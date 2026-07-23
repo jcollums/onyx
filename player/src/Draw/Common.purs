@@ -48,9 +48,12 @@ type Settings =
         }
       }
     }
-  , autoplay :: Boolean
+  , autoplay :: Boolean         -- ^ "bots": auto-hit notes at the strike line (NOT auto-start)
+  , autostart :: Boolean        -- ^ begin audio playback automatically once the song finishes loading
   , leftyFlip :: Boolean
   , staticVert :: Boolean
+  , blackBackground :: Boolean -- ^ paint the app background black instead of customize.background
+  , preview3D :: Boolean       -- ^ render the 3D sloped-highway view instead of the flat 2D view
   }
 
 type BadgeInfo =
@@ -74,6 +77,8 @@ type DrawStuff =
   , secsToPxHoriz :: Seconds -> Int -- now-offset in seconds -> pixels from left
   , minY :: Int
   , maxY :: Int
+  , track3DWidth :: Int -- ^ per-highway column width for the 3D view (set in Draw)
+  , track3DTop :: Int   -- ^ highest Y the 3D highways may reach (gap below vocals)
   }
 
 type Draw a = DrawStuff -> Effect a

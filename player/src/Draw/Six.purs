@@ -1,18 +1,19 @@
-module Draw.Six (drawSix) where
+module Draw.Six (drawSix, drawSixP) where
 
 import           Prelude
 
 import           Data.Array              (cons, range, snoc)
-import           Data.Foldable           (for_)
+import           Data.Foldable           (for_, any)
 import           Data.Int                (round, toNumber)
 import           Data.List               as L
 import           Data.Maybe              (Maybe (..))
-import           Data.Time.Duration      (Seconds, negateDuration)
+import           Data.Time.Duration      (Seconds (..), negateDuration)
 import           Data.Tuple              (Tuple (..))
 import           Graphics.Canvas         as C
 
 import           Draw.Common             (Draw, drawImage, fillRect, secToNum,
                                           setFillStyle, drawBeats, BadgeInfo, drawBadgeVertical)
+import           Draw.Perspective        (perspBox, perspCube, perspLine, strikePadPath, perspBand, clipHighway, perspBandsFromMap)
 import           Images
 import           OnyxMap                 as Map
 import           Song                    (GuitarNoteType (..), Six (..),
@@ -218,3 +219,239 @@ drawSix (Six six) badge targetX stuff = do
   drawBadgeVertical badge targetX widthHighway stuff
   -- Return targetX of next track
   pure $ targetX + widthHighway + customize.marginWidth
+
+-- | 3D perspective version of the GHL (6-fret) highway: 3 lanes with
+-- | black / white / both gems, plus open notes.
+drawSixP :: Six -> BadgeInfo -> Int -> Draw Int
+drawSixP (Six six) badge targetX stuff = do
+  let ctx = stuff.context
+      perspWidth = stuff.track3DWidth
+      p = perspBox targetX perspWidth stuff.track3DTop stuff.maxY 0.78 stuff.time
+      rect = p.rect
+      bottomY = rect.y + rect.height
+      autoplay = stuff.app.settings.autoplay
+      handed i = if stuff.app.settings.leftyFlip then 2 - i else i
+      laneBounds i = let h = handed i in { l: toNumber h / 3.0 + 0.045, r: toNumber (h + 1) / 3.0 - 0.045 }
+      openBounds = { l: 0.05, r: 0.95 }
+      energyFill = "#6cf7c6"
+      energyLit  = "#a5fae0" -- lightened cyan for a held energy (overdrive) tail
+      isEnergyAt secs = case Map.lookupLE secs six.energy of
+        Just { value: b } -> b
+        Nothing           -> false
+      -- GHL has 3 physical lanes, each holding a black gem, a white gem, or a
+      -- "both" gem; so the 9 fret lanes (b1-3/w1-3/bw1-3) collapse onto lanes
+      -- 0/1/2 distinguished by colour (`sc`), plus the full-width open (lane -1).
+      colors =
+        [ { get: _.open, lane: -1, sc: SixOpen  }
+        , { get: _.b1,   lane: 0,  sc: SixBlack }
+        , { get: _.b2,   lane: 1,  sc: SixBlack }
+        , { get: _.b3,   lane: 2,  sc: SixBlack }
+        , { get: _.w1,   lane: 0,  sc: SixWhite }
+        , { get: _.w2,   lane: 1,  sc: SixWhite }
+        , { get: _.w3,   lane: 2,  sc: SixWhite }
+        , { get: _.bw1,  lane: 0,  sc: SixBoth  }
+        , { get: _.bw2,  lane: 1,  sc: SixBoth  }
+        , { get: _.bw3,  lane: 2,  sc: SixBoth  }
+        ]
+      boundsOf col = if col.lane < 0 then openBounds else laneBounds col.lane
+      gemFill sc = case sc of
+        SixOpen  -> "#b14fd6"
+        SixWhite -> "#e6e6e6"
+        _        -> "#2d2d2d" -- black / both body
+      -- "lit" gem colour while a sustain is being held: brighten the dark/purple
+      -- gems; the white gem is already bright, so darken it a bit so the change
+      -- still reads.
+      litFill sc = case sc of
+        SixOpen  -> "#d98cf0" -- brighter purple
+        SixWhite -> "#c0c0c0" -- darkened white (kept clear of the lit black tone)
+        _        -> "#5a5a5a" -- gently brightened black / both body
+      gemEdge sc = case sc of
+        SixWhite -> "black"
+        SixOpen  -> "black"
+        _        -> "rgb(205,205,205)" -- light edge so dark gems read on the dark highway
+      whiteTop sc = case sc of
+        SixBoth -> true
+        _       -> false
+      drawTopFace xl xr yTop z1 z2 col = do
+        let tfl = p.xyzToRender { x: xl, y: yTop, z: z1 }
+            tfr = p.xyzToRender { x: xr, y: yTop, z: z1 }
+            tbr = p.xyzToRender { x: xr, y: yTop, z: z2 }
+            tbl = p.xyzToRender { x: xl, y: yTop, z: z2 }
+        C.setFillStyle ctx col
+        C.beginPath ctx
+        C.moveTo ctx tfl.x tfl.y
+        C.lineTo ctx tfr.x tfr.y
+        C.lineTo ctx tbr.x tbr.y
+        C.lineTo ctx tbl.x tbl.y
+        C.closePath ctx
+        C.fill ctx
+      drawTail col s1 s2 = do
+        let b = boundsOf col
+            cx = (b.l + b.r) / 2.0
+            hw = (b.r - b.l) * 0.30
+            s1' = if autoplay then max s1 stuff.time else s1
+            -- held = this sustain is currently crossing the strike line (being
+            -- auto-hit): light its tail up and keep its fret pad lit
+            held = autoplay && s1 <= stuff.time && stuff.time < s2
+        when (s1' < s2) do
+          -- keep the fret pad lit while held (open notes use the purple
+          -- strike-zone flash, kept lit via openHitting instead)
+          when (held && col.lane >= 0) do
+            C.setFillStyle ctx "rgba(255,255,255,0.55)"
+            strikePadPath ctx p b.l b.r
+            C.fill ctx
+          C.setStrokeStyle ctx "black"
+          C.setLineWidth ctx 1.5
+          C.setFillStyle ctx (if isEnergyAt s1 then (if held then energyLit else energyFill) else if held then litFill col.sc else gemFill col.sc)
+          perspCube ctx p { x1: cx - hw, x2: cx + hw, y1: 0.05, y2: 0.0, z1: s1', z2: s2 }
+      drawHead col secs sht = do
+        let b = boundsOf col
+            futureSecs = secToNum $ secs <> negateDuration stuff.time
+            fill = if isEnergyAt secs then energyFill else gemFill col.sc
+        if autoplay && futureSecs <= 0.0
+          then when ((-0.1) < futureSecs && col.lane >= 0) do
+            -- light the struck fret's pad white (open notes are handled by the
+            -- purple strike-zone flash drawn under the pads)
+            C.setFillStyle ctx "rgba(255,255,255,0.55)"
+            strikePadPath ctx p b.l b.r
+            C.fill ctx
+          else do
+            let z1 = secs <> Seconds (-0.012)
+                z2 = secs <> Seconds 0.012
+            C.setStrokeStyle ctx (gemEdge col.sc)
+            C.setFillStyle ctx fill
+            case sht of
+              Strum -> do
+                C.setLineWidth ctx 1.5
+                perspCube ctx p { x1: b.l, x2: b.r, y1: 0.09, y2: 0.0, z1: z1, z2: z2 }
+                when (whiteTop col.sc) (drawTopFace b.l b.r 0.09 z1 z2 "white")
+              Tap -> do
+                -- tap: a smaller note (like a HOPO) but semi-transparent
+                let inset = (b.r - b.l) * 0.24
+                C.setGlobalAlpha ctx 0.5
+                C.setLineWidth ctx 1.5
+                perspCube ctx p { x1: b.l + inset, x2: b.r - inset, y1: 0.06, y2: 0.0, z1: z1, z2: z2 }
+                when (whiteTop col.sc) (drawTopFace (b.l + inset) (b.r - inset) 0.06 z1 z2 "white")
+                C.setGlobalAlpha ctx 1.0
+              HOPO -> do
+                let inset = (b.r - b.l) * 0.24
+                C.setLineWidth ctx 1.5
+                perspCube ctx p { x1: b.l + inset, x2: b.r - inset, y1: 0.06, y2: 0.0, z1: z1, z2: z2 }
+                when (whiteTop col.sc) (drawTopFace (b.l + inset) (b.r - inset) 0.06 z1 z2 "white")
+  C.save ctx
+  clipHighway ctx p
+  -- highway floor
+  let topR = p.railingsX rect.y
+      botR = p.railingsX bottomY
+  C.setFillStyle ctx "rgb(38,38,50)"
+  C.beginPath ctx
+  C.moveTo ctx botR.left bottomY
+  C.lineTo ctx topR.left rect.y
+  C.lineTo ctx topR.right rect.y
+  C.lineTo ctx botR.right bottomY
+  C.closePath ctx
+  C.fill ctx
+  -- lane dividers
+  C.setStrokeStyle ctx "rgb(72,72,92)"
+  C.setLineWidth ctx 1.0
+  for_ [1, 2] \i -> perspLine ctx p
+    { x: toNumber i / 3.0, y: 0.0, z: p.minSecs }
+    { x: toNumber i / 3.0, y: 0.0, z: p.maxSecs }
+  -- rails
+  C.setStrokeStyle ctx "rgb(150,151,170)"
+  C.setLineWidth ctx 2.0
+  for_ [0.0, 1.0] \x -> perspLine ctx p
+    { x: x, y: 0.0, z: p.minSecs }
+    { x: x, y: 0.0, z: p.maxSecs }
+  -- solo highlight
+  perspBandsFromMap ctx p six.solo "rgba(91,137,185,0.3)"
+  -- strike line
+  let strikeL = p.xyzToRender { x: 0.0, y: 0.0, z: stuff.time }
+      strikeR = p.xyzToRender { x: 1.0, y: 0.0, z: stuff.time }
+  C.setStrokeStyle ctx "rgb(220,220,235)"
+  C.setLineWidth ctx 2.0
+  C.beginPath ctx
+  C.moveTo ctx strikeL.x strikeL.y
+  C.lineTo ctx strikeR.x strikeR.y
+  C.stroke ctx
+  -- strike-zone depth band (the region the pads occupy). zNear is its near
+  -- (bottom) edge, zFar its far (top) edge; depth matches strikePadPath's fixed
+  -- 5-lane-equivalent height, so it frames the pads exactly.
+  let zoneHalf = ((1.0 / 5.0) - 0.08) / 2.0 * p.strikeWidth
+      zNear = p.yToSecs (p.strikeY + zoneHalf) -- closer to viewer (bottom)
+      zFar  = p.yToSecs (p.strikeY - zoneHalf) -- toward horizon (top)
+      ztl = p.xyzToRender { x: 0.0, y: 0.0, z: zFar }
+      ztr = p.xyzToRender { x: 1.0, y: 0.0, z: zFar }
+      zbl = p.xyzToRender { x: 0.0, y: 0.0, z: zNear }
+      zbr = p.xyzToRender { x: 1.0, y: 0.0, z: zNear }
+      -- is the open note being auto-hit right now? true for a head within the
+      -- last 0.1s, and stays true while an open sustain is being held
+      openMap = _.open $ unwrap six.notes
+      openHitting = autoplay &&
+        ( any (\(Tuple _ v) -> case v of
+                SustainEnd -> false
+                _          -> true)
+              (Map.doTupleArray (Map.zoomAscDo (stuff.time <> Seconds (-0.1)) stuff.time openMap))
+          || case Map.lookupLE stuff.time openMap of
+               Just { value: Sustain _ } -> true
+               _                         -> false
+        )
+  -- open auto-hit: light the whole strike zone purple (the open note's colour),
+  -- drawn UNDER the pads so the area the strike line occupies flashes but the
+  -- fret pads stay on top
+  when openHitting $ perspBand ctx p zNear zFar "rgba(177,79,214,0.7)"
+  -- fret targets: 3 neutral pads (GHL frets are not colour-coded)
+  C.setStrokeStyle ctx "black"
+  C.setLineWidth ctx 1.0
+  for_ [0, 1, 2] \i -> do
+    let b = laneBounds i
+    C.setFillStyle ctx "rgb(120,120,135)"
+    strikePadPath ctx p b.l b.r
+    C.fill ctx
+    C.stroke ctx
+  -- purple highlight lines bracketing the strike zone (far/top + near/bottom edge)
+  C.setStrokeStyle ctx "#b14fd6"
+  C.setLineWidth ctx 2.0
+  C.beginPath ctx
+  C.moveTo ctx ztl.x ztl.y
+  C.lineTo ctx ztr.x ztr.y
+  C.stroke ctx
+  C.beginPath ctx
+  C.moveTo ctx zbl.x zbl.y
+  C.lineTo ctx zbr.x zbr.y
+  C.stroke ctx
+  -- sustain tails
+  for_ colors \col -> do
+    let evMap = col.get $ unwrap six.notes
+        evs = L.fromFoldable $ Map.doTupleArray (Map.zoomAscDo p.minSecs p.maxSecs evMap)
+        goSus mst lst = case lst of
+          L.Nil -> case mst of
+            Just s1 -> drawTail col s1 p.maxSecs
+            Nothing -> pure unit
+          L.Cons (Tuple secs v) rest -> do
+            case mst of
+              Just s1 -> drawTail col s1 secs
+              Nothing -> pure unit
+            goSus (case v of
+              Sustain _ -> Just secs
+              _         -> Nothing) rest
+        startSus = case Map.lookupLT p.minSecs evMap of
+          Just { key: s, value: Sustain _ } -> Just s
+          _                                 -> Nothing
+    goSus startSus evs
+  -- note heads (far to near)
+  for_ colors \col -> do
+    Map.zoomDescDo p.minSecs p.maxSecs (col.get $ unwrap six.notes) \secs v -> case v of
+      Note sht    -> drawHead col secs sht
+      Sustain sht -> drawHead col secs sht
+      SustainEnd  -> pure unit
+  -- top fade (matches the app background — black when that setting is on, else 54,59,123)
+  let bgFade = if stuff.app.settings.blackBackground then "16,16,22" else "54,59,123"
+  fadeGrad <- C.createLinearGradient ctx { x0: rect.x, y0: rect.y, x1: rect.x, y1: rect.y + rect.height * 0.30 }
+  C.addColorStop fadeGrad 0.0 ("rgba(" <> bgFade <> ",1.0)")
+  C.addColorStop fadeGrad 1.0 ("rgba(" <> bgFade <> ",0.0)")
+  C.setGradientFillStyle ctx fadeGrad
+  C.fillRect ctx { x: rect.x, y: rect.y, width: rect.width, height: rect.height * 0.30 }
+  C.restore ctx
+  drawBadgeVertical badge targetX perspWidth stuff
+  pure $ targetX + perspWidth + customize.marginWidth

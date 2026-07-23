@@ -3,7 +3,7 @@ module Main where
 import           Prelude
 
 import           Control.Monad.Except  (runExcept)
-import           Data.Array            (uncons, (:), concat, take, drop, concatMap)
+import           Data.Array            (uncons, null, (:), concat, take, drop, concatMap)
 import           Data.Either           (Either (..))
 import           Data.Int              (round, toNumber)
 import           Data.Maybe            (Maybe (..))
@@ -17,17 +17,17 @@ import           Foreign               (Foreign, isUndefined)
 import           Graphics.Canvas       as C
 import           RequestAnimationFrame (requestAnimationFrame)
 
-import           Audio                 (loadAudio, playFrom, stop)
+import           Audio                 (Audio, loadAudio, playFrom, stop)
 import           Draw                  (draw, getWindowDims, numMod, _B, _M)
-import           Draw.Common           (AppTime (..), Settings, Drawer (..))
+import           Draw.Common           (App, AppTime (..), Settings, Drawer (..), BadgeInfo, Draw)
 import           Images
 import           Song                  (Flex (..), Song (..), isForeignSong, vocalCount, DrumMode (..), Drums (..), drumsProTo4)
-import           Style                 (customize)
-import           Draw.Drums         (drawDrums)
-import           Draw.Five          (drawFiveFast)
-import           Draw.ProKeys       (drawProKeysFast)
-import           Draw.Protar        (drawProtar, eachChordsWidth)
-import           Draw.Six           (drawSix)
+import           Style                 (customize, preview3D)
+import           Draw.Drums         (drawDrums, drawDrumsP)
+import           Draw.Five          (drawFiveFast, drawFiveP)
+import           Draw.ProKeys       (drawProKeysFast, drawProKeysP)
+import           Draw.Protar        (drawProtar, drawProtarP, eachChordsWidth)
+import           Draw.Six           (drawSix, drawSixP)
 import           Draw.Vocal         (drawVocal)
 import           Draw.Amplitude     (drawAmplitude)
 import           Draw.Dance         (drawDance)
@@ -36,6 +36,11 @@ foreign import onyxSong :: Foreign
 
 foreign import onPoint
   :: ({x :: Int, y :: Int} -> Effect Unit)
+  -> Effect Unit
+
+-- Fires for each keydown with the (normalized) key, e.g. " " for the spacebar.
+foreign import onKey
+  :: (String -> Effect Unit)
   -> Effect Unit
 
 foreign import displayError :: String -> Effect Unit
@@ -93,6 +98,23 @@ drawLoading canvas = do
           smallDraw (bigX + smallSide) (bigY + moved)
   smalls
 
+-- Toggle between paused and playing at the given song time, then run `cont`
+-- with the updated app state. Shared by the on-screen play/pause button and the
+-- spacebar shortcut.
+togglePlay :: Audio -> Seconds -> App -> (App -> Effect Unit) -> Effect Unit
+togglePlay audio nowTheory app cont = case app.time of
+  Paused _ -> do
+    ms' <- Milliseconds <$> performanceNow
+    playFrom audio nowTheory $ cont app
+      { time = Playing
+        { startedPageTime: convertDuration ms'
+        , startedSongTime: nowTheory
+        }
+      }
+  Playing _ -> do
+    stop audio
+    cont app { time = Paused { pausedSongTime: nowTheory } }
+
 main :: Effect Unit
 main = catchException (\e -> displayError (show e) *> throwException e) do
   canvas <- C.getCanvasElementById "the-canvas" >>= \mc -> case mc of
@@ -101,6 +123,9 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
   ctx <- C.getContext2D canvas
   clicks <- Ref.new []
   onPoint \e -> Ref.modify_ (e : _) clicks
+  -- spacebar presses, drained once per frame to toggle play/pause
+  spacebars <- Ref.new []
+  onKey \k -> when (k == " ") $ Ref.modify_ (unit : _) spacebars
   song <- case runExcept $ isForeignSong onyxSong of
     Left  e    -> throwException $ error $ if isUndefined onyxSong
       then "No song data was found. Is there a song.js present?"
@@ -119,6 +144,25 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
               "global" -> "…"
               _        -> key
             , flexParts: let
+              -- Build one drawer per difficulty that chooses the 2D or 3D renderer
+              -- at draw time from the `preview3D` setting (read off DrawStuff).
+              -- This branches inside a single `draw` field rather than adding a
+              -- second field to this (huge, deeply-nested) record literal, which
+              -- would blow up the purs 0.12 row-type checker.
+              pick
+                :: forall a
+                 . (a -> BadgeInfo -> Int -> Draw Int)
+                -> (a -> BadgeInfo -> Int -> Draw Int)
+                -> Array (Tuple String a)
+                -> Array (Tuple String (BadgeInfo -> Int -> Draw Int))
+              pick d2 d3 = map \(Tuple dn dat) -> Tuple dn \badge x stuff ->
+                (if stuff.app.settings.preview3D then d3 dat else d2 dat) badge x stuff
+              only
+                :: forall a
+                 . (a -> BadgeInfo -> Int -> Draw Int)
+                -> Array (Tuple String a)
+                -> Array (Tuple String (BadgeInfo -> Int -> Draw Int))
+              only d2 = pick d2 d2
               inst enabled o = let
                 diff enabled' d = { enabled: enabled', diffName: fst d, draw: Drawer $ snd d }
                 in { typeName: o.typeName
@@ -137,7 +181,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       "keys" -> image_icon_keys
                       _      -> image_icon_guitar
                     , typeVertical: true
-                    , diffs: map (map drawFiveFast) ds
+                    , diffs: pick drawFiveFast drawFiveP ds
                     , count: 1
                     }
                 , case flex.six of
@@ -146,7 +190,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "6-Fret (GHL)"
                     , typeIcon: image_icon_ghl
                     , typeVertical: true
-                    , diffs: map (map drawSix) ds
+                    , diffs: pick drawSix drawSixP ds
                     , count: 1
                     }
                 , flip concatMap flex.drums $ \ds -> let
@@ -165,7 +209,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       DrumsReal -> image_icon_real_drums
                       _         -> image_icon_drums
                     , typeVertical: true
-                    , diffs: map (map drawDrums) ds
+                    , diffs: pick drawDrums drawDrumsP ds
                     , count: 1
                     }
                   in case dtype of
@@ -175,7 +219,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                         { typeName: "Drums (4)"
                         , typeIcon: image_icon_drums
                         , typeVertical: true
-                        , diffs: map (map drawDrums) unpro
+                        , diffs: pick drawDrums drawDrumsP unpro
                         , count: 1
                         }
                       in [normal, basic]
@@ -186,7 +230,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Pro Keys"
                     , typeIcon: image_icon_pro_keys
                     , typeVertical: true
-                    , diffs: map (map drawProKeysFast) ds
+                    , diffs: pick drawProKeysFast drawProKeysP ds
                     , count: 1
                     }
                 , case flex.protar of
@@ -199,7 +243,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       "bass" -> image_icon_pro_bass
                       _      -> image_icon_pro_guitar
                     , typeVertical: true
-                    , diffs: map (map drawProtar) ds
+                    , diffs: pick drawProtar drawProtarP ds
                     , count: 1
                     }
                 , case flex.dance of
@@ -208,7 +252,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Dance"
                     , typeIcon: image_icon_dance
                     , typeVertical: true
-                    , diffs: map (map drawDance) ds
+                    , diffs: only drawDance ds
                     , count: 1
                     }
                 , case flex.amplitude of
@@ -217,7 +261,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Amplitude"
                     , typeIcon: image_icon_amplitude
                     , typeVertical: true
-                    , diffs: map (map drawAmplitude) ds
+                    , diffs: only drawAmplitude ds
                     , count: 1
                     }
                 , case flex.vocal of
@@ -229,7 +273,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       2 -> image_icon_vocal_2
                       _ -> image_icon_vocal_1
                     , typeVertical: false
-                    , diffs: map (map drawVocal) ds
+                    , diffs: only drawVocal ds
                     , count: vocalCount ds
                     }
                 ]
@@ -237,8 +281,11 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
             }
           ) (case song of Song obj -> obj.parts)
         , autoplay: true
+        , autostart: false
         , leftyFlip: false
         , staticVert: false
+        , blackBackground: false
+        , preview3D: preview3D -- initial value from window.onyxPreview3D; toggleable in the menu
         }
   fillMenu (case song of Song obj -> obj) initialSettings
   let continueLoading = do
@@ -273,6 +320,8 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                   , secsToPxHoriz: \(Seconds secs) -> round (secs * customize.trackSpeed) + customize.targetPositionHoriz
                   , minY: 0
                   , maxY: windowH
+                  , track3DWidth: 230 -- overridden by Draw in 3D mode
+                  , track3DTop: 0     -- overridden by Draw in 3D mode
                   }
                 evts <- Ref.modify' (\evts -> {state: [], value: evts}) clicks
                 let endTime = case song of Song obj -> obj.end
@@ -285,23 +334,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                             handle et app_ { menuOpen = false }
                           else if _M <= x && x <= _M + _B
                             then if windowH - _M * 2 - _B * 2 <= y && y <= windowH - _M * 2 - _B
-                              then case app_.time of -- play/pause button
-                                Paused o -> do
-                                  ms' <- Milliseconds <$> performanceNow
-                                  playFrom audio nowTheory do
-                                    handle et app_
-                                      { time = Playing
-                                        { startedPageTime: convertDuration ms'
-                                        , startedSongTime: nowTheory
-                                        }
-                                      }
-                                Playing o -> do
-                                  stop audio
-                                  handle et app_
-                                    { time = Paused
-                                      { pausedSongTime: nowTheory
-                                      }
-                                    }
+                              then togglePlay audio nowTheory app_ (handle et) -- play/pause button
                               else if windowH - _M - _B <= y && y <= windowH - _M
                                 then do -- gear button
                                   openMenu
@@ -338,10 +371,30 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       }
                   _ -> handle evts app'
           settings <- readMenu
-          continue app { settings = settings }
-        in loop
-          { settings: initialSettings
-          , time: Paused { pausedSongTime: Seconds 0.0 }
-          , menuOpen: false
-          }
+          -- a spacebar press this frame toggles play/pause (collapsing multiple
+          -- presses into one), reusing the same path as the on-screen button
+          presses <- Ref.modify' (\ks -> { state: [], value: ks }) spacebars
+          let app' = app { settings = settings }
+          if null presses
+            then continue app'
+            else togglePlay audio nowTheory app' continue
+        in do
+          -- read the (URL-applied) menu so the Autoplay toggle can be set via link
+          settings0 <- readMenu
+          if settings0.autostart
+            then do
+              ms' <- Milliseconds <$> performanceNow
+              playFrom audio (Seconds 0.0) $ loop
+                { settings: initialSettings
+                , time: Playing
+                  { startedPageTime: convertDuration ms'
+                  , startedSongTime: Seconds 0.0
+                  }
+                , menuOpen: false
+                }
+            else loop
+              { settings: initialSettings
+              , time: Paused { pausedSongTime: Seconds 0.0 }
+              , menuOpen: false
+              }
   continueLoading

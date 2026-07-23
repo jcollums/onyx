@@ -174,6 +174,11 @@ function AudioHandle(audioContext, audio){
   });
 
   self.playFrom = function(t, cb){
+    // browsers start the context suspended until a user gesture; nudge it so
+    // autostart (and post-gesture playback) actually produces sound
+    if (audioContext.state === 'suspended') {
+      audioContext.resume();
+    }
     if (t < self.audio.duration) {
       var source = audioContext.createBufferSource(audio);
       source.buffer = audio;

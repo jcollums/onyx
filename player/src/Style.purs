@@ -1,4 +1,8 @@
-module Style (SustainColors, customize) where
+module Style (SustainColors, customize, preview3D) where
+
+-- | Generation-time flag: render the 3D sloped-highway view instead of the
+-- | flat top-down view. Set via `window.onyxPreview3D` in the generated output.
+foreign import preview3D :: Boolean
 
 type SustainColors =
   { light :: String

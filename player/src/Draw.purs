@@ -3,7 +3,7 @@ module Draw (draw, getWindowDims, numMod, _M, _B) where
 import           Prelude
 
 import           Control.MonadZero  (guard)
-import           Data.Array         (uncons)
+import           Data.Array         (length, uncons)
 import           Data.Foldable      (for_)
 import           Data.Int           (round, toNumber)
 import           Data.Maybe         (Maybe (..))
@@ -14,6 +14,7 @@ import           Graphics.Canvas    as C
 import           Draw.Common        (AppTime (..), Draw, drawImage,
                                      fillRect, onContext, setFillStyle,
                                      showTimestamp, Drawer (..))
+import           Draw.Perspective   (perspBoxGeom)
 import           Images
 import           OnyxMap            as Map
 import           Song               (Song (..))
@@ -28,24 +29,52 @@ draw stuff = do
   dims@{width: windowW, height: windowH} <- getWindowDims
   cdims <- C.getCanvasDimensions stuff.canvas
   when (cdims /= dims) (C.setCanvasDimensions stuff.canvas dims)
-  setFillStyle customize.background stuff
+  setFillStyle (if stuff.app.settings.blackBackground then "rgb(16,16,22)" else customize.background) stuff
   fillRect { x: 0.0, y: 0.0, width: windowW, height: windowH } stuff
   let song = case stuff.song of Song s -> s
+      -- 3D highway layout, computed up front so the overlay can be placed in the
+      -- gap above the highways; reused below to size and position the highways.
+      countTracks vert = length do
+        part <- stuff.app.settings.parts
+        fpart <- part.flexParts
+        d <- fpart.difficulties
+        guard d.enabled
+        guard $ fpart.typeVertical == vert
+        pure unit
+      numVert3D = countTracks true
+      numHoriz3D = countTracks false -- vocal tracks (drawn across the top)
+      -- leave a gap below the vocal area equal to the vocal area's own height;
+      -- with no vocals, still leave a gap one vocal-height tall at the top
+      highwayTop3D = max 180 (numHoriz3D * (180 + _M) + numHoriz3D * 180)
+      -- divide the remaining width so the highways fill the window
+      startX3D = _M + _B + _M
+      avail3D = round windowW - startX3D - _M
+      w3D = if numVert3D <= 0 then 230 else (avail3D - (numVert3D - 1) * _M) / numVert3D
+      colW3D = max 80 w3D
+      -- the highways are bottom-anchored and (for narrow columns) shorter than the
+      -- available height, so the overlay anchors to the actual box top — the same
+      -- geometry the drawers use — to sit just above the highways, not at the
+      -- abstract gap boundary highwayTop3D.
+      highwayBoxTop3D = (perspBoxGeom startX3D colW3D highwayTop3D (round windowH)).rect.y
 
-  -- Draw timestamp and section name
+  -- Draw timestamp and section name. In 3D the bottom-right corner is taken by a
+  -- highway, so the overlay moves up into the empty band between the vocal area
+  -- and the instrument highways (anchored just above the highways' top edge).
   setFillStyle customize.timestampColor stuff
   onContext
     (\ctx -> do
       C.setFont ctx customize.timestampFont
       C.setTextAlign ctx C.AlignRight
+      let timeY    = if stuff.app.settings.preview3D then highwayBoxTop3D - 12.0 else windowH - 20.0
+          sectionY = if stuff.app.settings.preview3D then highwayBoxTop3D - 37.0 else windowH - 45.0
       C.fillText ctx
         (showTimestamp stuff.time)
         (windowW - 20.0)
-        (windowH - 20.0)
+        timeY
       for_ (Map.lookupLE stuff.time song.sections) \o -> C.fillText ctx
         o.value
         (windowW - 20.0)
-        (windowH - 45.0)
+        sectionY
     ) stuff
 
   -- Draw the visible instrument tracks in sequence
@@ -65,7 +94,9 @@ draw stuff = do
       drawNonVocals = drawSubset true (_M + _B + _M)
       drawVocals = drawSubset false 0
   -- first draw everything but vocals
-  if stuff.app.settings.staticVert
+  if stuff.app.settings.preview3D
+    then drawNonVocals stuff { track3DWidth = colW3D, track3DTop = highwayTop3D }
+    else if stuff.app.settings.staticVert
     then let
       betweenTargets = windowH * 0.65
       Seconds now = stuff.time
