@@ -1,14 +1,57 @@
 #!/bin/bash
 BUILD_DIR=$(cd $(dirname "$0") && pwd -P)
 
+BREW_EXTRA=()
+BASE_YAML="$BUILD_DIR/stack.yaml"
 case $(uname) in
   MINGW* )
-    export STACK_YAML=stack-ghc-9.2.yaml
+    BASE_YAML="$BUILD_DIR/stack-ghc-9.2.yaml"
+    ;;
+  Darwin )
+    # On Apple Silicon Homebrew lives in /opt/homebrew (not /usr/local), which
+    # is NOT a default compiler/linker search path. Bindings like
+    # mpg123-bindings (mpg123.h) and rubberband need these dirs explicitly.
+    BREW_PREFIX=$(brew --prefix 2>/dev/null || echo /opt/homebrew)
+    if [ -d "$BREW_PREFIX" ]; then
+      BREW_EXTRA=(
+        --extra-lib-dirs="$BREW_PREFIX"/lib
+        --extra-include-dirs="$BREW_PREFIX"/include
+      )
+    fi
+    # fltkhs bundles an old zlib whose zutil.h does
+    #   #if defined(MACOS) || defined(TARGET_OS_MAC)
+    #   #  ifndef fdopen
+    #   #    define fdopen(fd,mode) NULL  /* No fdopen() */
+    # On modern macOS TARGET_OS_MAC is defined, so this (pre-OS X "Classic Mac")
+    # branch clobbers the real fdopen and breaks the SDK <stdio.h>. Define fdopen
+    # to itself (identity macro) so the `#ifndef fdopen` guard skips the bad
+    # redefinition while real fdopen calls are unaffected. Flows into FLTK's
+    # bundled C build via makeinclude's @CPPFLAGS@.
+    # Old bundled libpng (pngpriv.h) likewise includes the Classic Mac OS
+    # <fp.h> when TARGET_OS_MAC is defined. macos-compat/fp.h shims it to
+    # <math.h>; add that dir to the C include path.
+    export CPPFLAGS="${CPPFLAGS:-} -Dfdopen=fdopen -I$BUILD_DIR/macos-compat"
+    # The bundled FLTK's Cocoa backend uses CoreGraphics APIs (e.g.
+    # CGWindowListCreateImageFromArray) that Apple marked "obsoleted in macOS
+    # 15.0" -- using them against a >=15 SDK is a hard error. Targeting an
+    # earlier deployment version demotes those to (allowed) deprecation
+    # warnings. Belt-and-suspenders: env var + explicit flag.
+    export MACOSX_DEPLOYMENT_TARGET=14.0
+    export CPPFLAGS="$CPPFLAGS -mmacosx-version-min=14.0"
     ;;
 esac
+
+# stack.yaml can't compute absolute paths, but the freetype2 ghc-options needs
+# one (see that file). Resolve the @ONYX_HS_DIR@ placeholder into a generated
+# config kept in this same directory (so relative `packages:`/extra-deps paths
+# still resolve), and point stack at it.
+GEN_YAML="$BUILD_DIR/.stack-local-resolved.yaml"
+sed "s#@ONYX_HS_DIR@#$BUILD_DIR#g" "$BASE_YAML" > "$GEN_YAML"
+export STACK_YAML="$GEN_YAML"
 
 env PKG_CONFIG_PATH="$BUILD_DIR"/dependencies/root/lib/pkgconfig \
   LD_LIBRARY_PATH="$BUILD_DIR"/dependencies/root/lib \
   stack "$@" \
   --extra-lib-dirs="$BUILD_DIR"/dependencies/root/lib \
-  --extra-include-dirs="$BUILD_DIR"/dependencies/root/include
+  --extra-include-dirs="$BUILD_DIR"/dependencies/root/include \
+  "${BREW_EXTRA[@]}"

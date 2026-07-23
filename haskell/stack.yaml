@@ -66,3 +66,12 @@ flags:
     bundled: true
     opengl: true
 allow-newer: true
+ghc-options:
+  # macOS: freetype2-0.2.0's bundled gzip skips its `Byte` typedef when
+  # TARGET_OS_MAC is defined; force-include a header that supplies it.
+  # See macos-freetype-byte-fix.h. The @ONYX_HS_DIR@ placeholder is replaced
+  # with this directory's absolute path at build time by ./stack-local (stack
+  # can't compute paths itself, and -optc-include resolves relative to the
+  # package build dir, not the project). On non-macOS the typedef is identical
+  # to the one already present, so this is harmless there too.
+  freetype2: -optc-include -optc@ONYX_HS_DIR@/macos-freetype-byte-fix.h

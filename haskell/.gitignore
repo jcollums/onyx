@@ -10,3 +10,5 @@ stack*.yaml.lock
 onyx-20*
 onyx-command-line-*
 *.AppImage
+.stack-local-resolved.yaml
+.stack-local-resolved.yaml.lock

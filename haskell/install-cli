@@ -2,6 +2,14 @@
 set -e
 set -u
 
+# Match the config ./stack-local built under (it resolves the @ONYX_HS_DIR@
+# placeholder in stack.yaml into this generated file), so `stack exec which
+# onyx` below finds the binary from that same build plan.
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+if [ -f "$SELF_DIR/.stack-local-resolved.yaml" ]; then
+  export STACK_YAML="$SELF_DIR/.stack-local-resolved.yaml"
+fi
+
 case $(uname) in
   MINGW* )
     DEFAULT_BIN_DIR="$HOME/Appdata/Roaming/local/bin"

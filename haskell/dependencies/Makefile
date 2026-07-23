@@ -14,6 +14,10 @@ ogg:
 	cd libs/ogg && make install
 
 vorbis:
+	# Strip the obsolete -force_cpusubtype_ALL flag, which the modern macOS
+	# linker rejects ("ld: unknown options: -force_cpusubtype_ALL").
+	# autogen.sh regenerates configure from configure.ac, so patch the source.
+	cd libs/vorbis && sed -i.bak 's/ -force_cpusubtype_ALL//g' configure.ac && rm -f configure.ac.bak
 	cd libs/vorbis && ./autogen.sh
 	cd libs/vorbis && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig ./configure --prefix=$(current_dir)/root
 	cd libs/vorbis && make
@@ -24,13 +28,13 @@ opus:
 	# and if we don't set the version, then libsndfile won't use any external libs
 	cd libs/opus && echo 'PACKAGE_VERSION="1.4"' > package_version
 	cd libs/opus && ./autogen.sh
-	cd libs/opus && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig LDFLAGS="-lssp" ./configure --prefix=$(current_dir)/root
+	cd libs/opus && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig ./configure --prefix=$(current_dir)/root
 	cd libs/opus && make
 	cd libs/opus && make install
 
 flac:
 	cd libs/flac && ./autogen.sh
-	cd libs/flac && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig LDFLAGS="-lssp" ./configure --prefix=$(current_dir)/root
+	cd libs/flac && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig ./configure --prefix=$(current_dir)/root
 	cd libs/flac && make
 	cd libs/flac && make install
 
@@ -76,7 +80,7 @@ lame:
 libsndfile:
 	# repo is on 1.0.31 because of https://github.com/libsndfile/libsndfile/issues/827
 	cd libs/libsndfile && ./autogen.sh
-	cd libs/libsndfile && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig ./configure --prefix=$(current_dir)/root
+	cd libs/libsndfile && env PKG_CONFIG_PATH=$(current_dir)/root/lib/pkgconfig CFLAGS="-std=gnu11" ./configure --prefix=$(current_dir)/root
 	cd libs/libsndfile && make
 	cd libs/libsndfile && make install
 
