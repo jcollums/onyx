@@ -1,18 +1,19 @@
-module Draw.Five (drawFiveFast) where
+module Draw.Five (drawFiveFast, drawFiveP) where
 
 import           Prelude
 
 import           Data.Array              (cons, range, snoc)
-import           Data.Foldable           (for_)
+import           Data.Foldable           (for_, any)
 import           Data.Int                (round, toNumber)
 import           Data.List               as L
 import           Data.Maybe              (Maybe (..), isJust, isNothing)
-import           Data.Time.Duration      (Seconds, negateDuration)
+import           Data.Time.Duration      (Seconds (..), negateDuration)
 import           Data.Tuple              (Tuple (..))
 import           Graphics.Canvas         as C
 
 import           Draw.Common             (Draw, drawImage, drawLaneCap, drawLaneBody, fillRect,
                                           secToNum, setFillStyle, drawBeats, BadgeInfo, drawBadgeVertical)
+import           Draw.Perspective        (perspBox, perspCube, perspLine, strikePadPath, clipHighway, perspBand, perspColBand)
 import           Images
 import           OnyxMap                 as Map
 import           Song
@@ -213,3 +214,281 @@ drawFiveFast ff badge targetX stuff = do
   drawBadgeVertical badge targetX widthHighway stuff
   -- Return targetX of next track
   pure $ targetX + widthHighway + customize.marginWidth
+
+-- | 3D perspective version of the 5-fret highway: a sloped trapezoid where
+-- | notes grow as they approach the strike line.
+drawFiveP :: FiveFast -> BadgeInfo -> Int -> Draw Int
+drawFiveP ff badge targetX stuff = do
+  let ctx = stuff.context
+      perspWidth = stuff.track3DWidth
+      -- this track's perspective column: `perspWidth` wide, strike line 0.78 of
+      -- the way down the box (most of the highway is the approach, a sliver is
+      -- past the line), top clamped to track3DTop (the gap below the vocal area).
+      p = perspBox targetX perspWidth stuff.track3DTop stuff.maxY 0.78 stuff.time
+      rect = p.rect
+      bottomY = rect.y + rect.height
+      -- mirror lane order 0..4 for left-handed players
+      handedness n = if stuff.app.settings.leftyFlip then 4 - n else n
+      -- One fret descriptor. `l`/`r` are normalized lane edges (0 = left rail,
+      -- 1 = right rail, measured at the strike line); the ±0.04 insets keep the
+      -- gem off the lane dividers. `fill` is the gem colour, `shades` the
+      -- sustain-tail colour ramp.
+      -- `get` reads the notes map, `lane` the freeform-lanes map — kept as
+      -- separate fields (with separate accessor literals) because a record field
+      -- accessor monomorphizes to its first use, so one field cannot index both
+      -- FiveEach (SustainOD ..) and FiveEach SustainBool.
+      mkFret get lane i fill shades = let li = handedness i in
+        { get: get, lane: lane, l: toNumber li / 5.0 + 0.04, r: toNumber (li + 1) / 5.0 - 0.04, fill: fill, isOpen: false, shades: shades }
+      -- standard fret gem colours (matching the 2D gem images); open spans the
+      -- full width (l 0.05 .. r 0.95) and is purple
+      colors =
+        [ { get: _.open,   lane: _.open,   l: 0.05, r: 0.95, fill: "#b14fd6", isOpen: true, shades: customize.sustainPurple }
+        , mkFret _.green  _.green  0 "#51e84e" customize.sustainGreen
+        , mkFret _.red    _.red    1 "#e55050" customize.sustainRed
+        , mkFret _.yellow _.yellow 2 "#e1ea2c" customize.sustainYellow
+        , mkFret _.blue   _.blue   3 "#2c8eea" customize.sustainBlue
+        , mkFret _.orange _.orange 4 "#e8ad19" customize.sustainOrange
+        ]
+      energyFill = "#6cf7c6" -- cyan: overrides the gem colour while star power is active
+      energyLit  = "#a5fae0" -- lightened cyan for a held energy (overdrive) tail
+      -- padded ascending list of states across the visible range (for sustains)
+      zoomAsc = addMax $ addMin $ L.fromFoldable $ Map.doTupleArray (Map.zoomAscDo p.minSecs p.maxSecs ff)
+      zoomDesc = L.reverse zoomAsc
+      addMin L.Nil = let
+        s = case Map.lookupLE p.minSecs ff of
+          Nothing -> emptyFiveState
+          Just o  -> extendFive _.future o.value
+        in L.Cons (Tuple p.minSecs s) L.Nil
+      addMin xs@(L.Cons (Tuple _ fs) _) = L.Cons (Tuple p.minSecs (extendFive _.past fs)) xs
+      -- extend the last state up to maxSecs so a tail whose end is off the top
+      -- still draws continuously from its head (no "pop in")
+      addMax (L.Cons t@(Tuple _ fs) L.Nil) = L.Cons t $ L.Cons (Tuple p.maxSecs (extendFive _.future fs)) L.Nil
+      addMax (L.Cons t rest) = L.Cons t $ addMax rest
+      addMax L.Nil = L.Nil
+  C.save ctx
+  clipHighway ctx p
+  -- Highway surface drawn back-to-front. The structural greys brighten with
+  -- visual priority: floor rgb(38,38,50) (darkest) < lane dividers rgb(72,72,92)
+  -- < side rails rgb(150,151,170) < strike line rgb(220,220,235) (brightest).
+  -- highway floor (trapezoid: narrow at the far railings, wide at the bottom)
+  let topR = p.railingsX rect.y
+      botR = p.railingsX bottomY
+  C.setFillStyle ctx "rgb(38,38,50)"
+  C.beginPath ctx
+  C.moveTo ctx botR.left bottomY
+  C.lineTo ctx topR.left rect.y
+  C.lineTo ctx topR.right rect.y
+  C.lineTo ctx botR.right bottomY
+  C.closePath ctx
+  C.fill ctx
+  -- lane dividers
+  C.setStrokeStyle ctx "rgb(72,72,92)"
+  C.setLineWidth ctx 1.0
+  for_ (range 1 4) \i -> perspLine ctx p
+    { x: toNumber i / 5.0, y: 0.0, z: p.minSecs }
+    { x: toNumber i / 5.0, y: 0.0, z: p.maxSecs }
+  -- rails
+  C.setStrokeStyle ctx "rgb(150,151,170)"
+  C.setLineWidth ctx 2.0
+  for_ [0.0, 1.0] \x -> perspLine ctx p
+    { x: x, y: 0.0, z: p.minSecs }
+    { x: x, y: 0.0, z: p.maxSecs }
+  -- freeform lanes (trill/tremolo/roll, and BRE over all frets): a grey band on
+  -- the floor under the notes, matching 2D's drawLane
+  for_ colors \col -> do
+    let laneL = if col.isOpen then 0.04 else col.l
+        laneR = if col.isOpen then 0.96 else col.r
+        goLane (L.Cons (Tuple s1 (FiveState fs1)) rest@(L.Cons (Tuple s2 _) _)) = do
+          let active = (col.lane $ unwrap fs1.lanes).future || (not col.isOpen && fs1.bre.future)
+          when active $ perspColBand ctx p laneL laneR s1 s2 customize.freeformLane
+          goLane rest
+        goLane _ = pure unit
+    goLane zoomAsc
+  -- solo highlight
+  let goSolo (L.Cons (Tuple ss1 (FiveState sfs)) srest@(L.Cons (Tuple ss2 _) _)) = do
+        when sfs.solo.future $ perspBand ctx p ss1 ss2 "rgba(91,137,185,0.3)"
+        goSolo srest
+      goSolo _ = pure unit
+  goSolo zoomAsc
+  -- strike line
+  let strikeL = p.xyzToRender { x: 0.0, y: 0.0, z: stuff.time }
+      strikeR = p.xyzToRender { x: 1.0, y: 0.0, z: stuff.time }
+  C.setStrokeStyle ctx "rgb(220,220,235)"
+  C.setLineWidth ctx 2.0
+  C.beginPath ctx
+  C.moveTo ctx strikeL.x strikeL.y
+  C.lineTo ctx strikeR.x strikeR.y
+  C.stroke ctx
+  -- strike-zone depth band (the region the pads occupy). zNear is its near
+  -- (bottom) edge, zFar its far (top) edge; depth matches strikePadPath's fixed
+  -- 5-lane-equivalent height, so it frames the pads exactly.
+  let zoneHalf = ((1.0 / 5.0) - 0.08) / 2.0 * p.strikeWidth
+      zNear = p.yToSecs (p.strikeY + zoneHalf) -- closer to viewer (bottom)
+      zFar  = p.yToSecs (p.strikeY - zoneHalf) -- toward horizon (top)
+      ztl = p.xyzToRender { x: 0.0, y: 0.0, z: zFar }
+      ztr = p.xyzToRender { x: 1.0, y: 0.0, z: zFar }
+      zbl = p.xyzToRender { x: 0.0, y: 0.0, z: zNear }
+      zbr = p.xyzToRender { x: 1.0, y: 0.0, z: zNear }
+      -- does this chart contain open notes at all? (open notes are optional in
+      -- 5-fret, so the purple strike-zone treatment is only added when present)
+      hasOpen = any (\(FiveState fs) -> isJust (unwrap fs.notes).open.now) ff
+      -- is the open note being auto-hit right now? true for a head within the
+      -- last 0.1s, and stays true while an open sustain is being held (so the
+      -- under-pad purple flash persists through the hold, like a head hit)
+      openHitting = stuff.app.settings.autoplay &&
+        ( any (\(Tuple _ (FiveState fs)) -> isJust (unwrap fs.notes).open.now)
+              (Map.doTupleArray (Map.zoomAscDo (stuff.time <> Seconds (-0.1)) stuff.time ff))
+          || case Map.lookupLE stuff.time ff of
+               Just { value: FiveState fs } -> isJust (unwrap fs.notes).open.future
+               _                            -> false )
+  -- open auto-hit: light the whole strike zone purple (the open note's colour),
+  -- drawn UNDER the pads so the area the strike line occupies flashes but the
+  -- fret pads stay on top
+  when openHitting $ perspBand ctx p zNear zFar "rgba(177,79,214,0.7)"
+  -- fret targets: flat pads on the floor at the strike, sized to look square
+  C.setStrokeStyle ctx "black"
+  C.setLineWidth ctx 1.0
+  for_ colors \col -> when (not col.isOpen) do
+    C.setFillStyle ctx col.fill
+    strikePadPath ctx p col.l col.r
+    C.fill ctx
+    C.stroke ctx
+  -- purple highlight lines bracketing the strike zone (far/top + near/bottom
+  -- edge), only when the chart actually has open notes
+  when hasOpen do
+    C.setStrokeStyle ctx "#b14fd6"
+    C.setLineWidth ctx 2.0
+    C.beginPath ctx
+    C.moveTo ctx ztl.x ztl.y
+    C.lineTo ctx ztr.x ztr.y
+    C.stroke ctx
+    C.beginPath ctx
+    C.moveTo ctx zbl.x zbl.y
+    C.lineTo ctx zbr.x zbr.y
+    C.stroke ctx
+  -- sustains (drawn under the note cubes): clamp to the strike when autoplaying,
+  -- and light the tail up while it is being held
+  let autoplay = stuff.app.settings.autoplay
+  for_ colors \col -> do
+    -- tail = a low cube (0.05 tall) down the centre of the lane, 60% of the lane
+    -- wide (half-width hw = 0.30 of the lane), running from the note (z1) to its end (z2)
+    let cx = (col.l + col.r) / 2.0
+        hw = (col.r - col.l) * 0.30
+        goSus (L.Cons (Tuple s1 (FiveState fs1)) rest@(L.Cons (Tuple s2 _) _)) = do
+          case (col.get $ unwrap fs1.notes).future of
+            Nothing -> pure unit
+            Just energy -> do
+              let s1' = if autoplay then max s1 stuff.time else s1
+                  held = autoplay && s1 <= stuff.time && stuff.time < s2
+                  tailRec = { x1: cx - hw, x2: cx + hw, y1: 0.05, y2: 0.0, z1: s1', z2: s2 }
+              when (s1' < s2) do
+                C.setStrokeStyle ctx "black"
+                C.setLineWidth ctx 1.5
+                C.setFillStyle ctx (if energy then (if held then energyLit else energyFill) else if held then col.shades.light else col.fill)
+                perspCube ctx p tailRec
+                -- brighten the held tail a touch
+                when (held && not energy) do
+                  C.setFillStyle ctx "rgba(255,255,255,0.3)"
+                  perspCube ctx p tailRec
+              -- keep the fret pad lit while held; open notes instead rely on the
+              -- purple strike-zone flash (kept lit via openHitting), matching the
+              -- look of a non-sustained open hit rather than a bar over the pads
+              when (held && not col.isOpen) do
+                C.setFillStyle ctx col.shades.light
+                strikePadPath ctx p col.l col.r
+                C.fill ctx
+          goSus rest
+        goSus _ = pure unit
+    goSus zoomAsc
+  -- notes (far to near so nearer notes draw on top); strike-zone hits light up
+  for_ zoomDesc \(Tuple secs (FiveState fs)) -> for_ colors \col ->
+    case (col.get $ unwrap fs.notes).now of
+      Nothing -> pure unit
+      Just sht -> do
+        let futureSecs = secToNum $ secs <> negateDuration stuff.time
+        if stuff.app.settings.autoplay && futureSecs <= 0.0
+          then when ((-0.1) < futureSecs && not col.isOpen) do
+            -- being hit now: flash this lane's pad (fades out). Open notes flash
+            -- the whole strike zone purple instead, drawn under the pads above.
+            C.setFillStyle ctx (col.shades.hit $ (futureSecs + 0.1) / 0.05)
+            strikePadPath ctx p col.l col.r
+            C.fill ctx
+          else do
+            -- the gem is a cube spanning the lane (x col.l..col.r), 0.09 tall in
+            -- highway units (y2 0 = floor), and ±0.012 s thick in z so it has a
+            -- visible front and back face. Strum = full cube; HOPO/Tap inset smaller.
+            let isEnergy = fs.energy.future
+                z1 = secs <> Seconds (-0.012)
+                z2 = secs <> Seconds 0.012
+            C.setFillStyle ctx (if isEnergy then energyFill else col.fill)
+            case sht of
+              Strum -> do
+                C.setStrokeStyle ctx "black"
+                C.setLineWidth ctx 1.5
+                perspCube ctx p { x1: col.l, x2: col.r, y1: 0.09, y2: 0.0, z1: z1, z2: z2 }
+              Tap -> do
+                -- tap: drawn exactly like a HOPO (smaller, light border, white
+                -- top); the only distinguishing feature is the transparency
+                let inset = (col.r - col.l) * 0.24
+                    ol = col.l + inset
+                    orr = col.r - inset
+                    rec = { x1: ol, x2: orr, y1: 0.06, y2: 0.0, z1: z1, z2: z2 }
+                C.setGlobalAlpha ctx 0.5
+                C.setStrokeStyle ctx "rgb(200,200,200)"
+                C.setLineWidth ctx 1.5
+                perspCube ctx p rec
+                -- white top surface
+                let tfl = p.xyzToRender { x: ol,  y: 0.06, z: z1 }
+                    tfr = p.xyzToRender { x: orr, y: 0.06, z: z1 }
+                    tbr = p.xyzToRender { x: orr, y: 0.06, z: z2 }
+                    tbl = p.xyzToRender { x: ol,  y: 0.06, z: z2 }
+                C.setFillStyle ctx "white"
+                C.setStrokeStyle ctx "black"
+                C.setLineWidth ctx 1.0
+                C.beginPath ctx
+                C.moveTo ctx tfl.x tfl.y
+                C.lineTo ctx tfr.x tfr.y
+                C.lineTo ctx tbr.x tbr.y
+                C.lineTo ctx tbl.x tbl.y
+                C.closePath ctx
+                C.fill ctx
+                C.stroke ctx
+                C.setGlobalAlpha ctx 1.0
+              HOPO -> do
+                -- HOPO: smaller note with a light border and a white top
+                let inset = (col.r - col.l) * 0.24
+                    ol = col.l + inset
+                    orr = col.r - inset
+                    rec = { x1: ol, x2: orr, y1: 0.06, y2: 0.0, z1: z1, z2: z2 }
+                C.setStrokeStyle ctx "rgb(200,200,200)"
+                C.setLineWidth ctx 1.5
+                perspCube ctx p rec
+                -- white top surface
+                let tfl = p.xyzToRender { x: ol,  y: 0.06, z: z1 }
+                    tfr = p.xyzToRender { x: orr, y: 0.06, z: z1 }
+                    tbr = p.xyzToRender { x: orr, y: 0.06, z: z2 }
+                    tbl = p.xyzToRender { x: ol,  y: 0.06, z: z2 }
+                C.setFillStyle ctx "white"
+                C.setStrokeStyle ctx "black"
+                C.setLineWidth ctx 1.0
+                C.beginPath ctx
+                C.moveTo ctx tfl.x tfl.y
+                C.lineTo ctx tfr.x tfr.y
+                C.lineTo ctx tbr.x tbr.y
+                C.lineTo ctx tbl.x tbl.y
+                C.closePath ctx
+                C.fill ctx
+                C.stroke ctx
+  -- Fade the far (top) 30% of the highway into the background so notes/rails
+  -- dissolve in rather than popping at the box edge. The fade colour matches the
+  -- app background — 54,59,123 normally, black when that setting is on — opaque
+  -- at the very top fading to transparent lower down.
+  let bgFade = if stuff.app.settings.blackBackground then "16,16,22" else "54,59,123"
+  fadeGrad <- C.createLinearGradient ctx { x0: rect.x, y0: rect.y, x1: rect.x, y1: rect.y + rect.height * 0.30 }
+  C.addColorStop fadeGrad 0.0 ("rgba(" <> bgFade <> ",1.0)")
+  C.addColorStop fadeGrad 1.0 ("rgba(" <> bgFade <> ",0.0)")
+  C.setGradientFillStyle ctx fadeGrad
+  C.fillRect ctx { x: rect.x, y: rect.y, width: rect.width, height: rect.height * 0.30 }
+  C.restore ctx
+  drawBadgeVertical badge targetX perspWidth stuff
+  pure $ targetX + perspWidth + customize.marginWidth

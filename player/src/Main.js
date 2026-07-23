@@ -21,6 +21,23 @@ exports.onPoint = function(onclick) {
   };
 };
 
+exports.onKey = function(onkey) {
+  return function() {
+    window.addEventListener("keydown", function(e) {
+      var t = e.target;
+      // don't hijack keys while the user is interacting with a menu control
+      if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) {
+        return;
+      }
+      var key = (e.key === "Spacebar") ? " " : e.key; // normalize legacy name
+      if (key === " ") {
+        e.preventDefault(); // stop the page from scrolling on spacebar
+      }
+      onkey(key)();
+    });
+  };
+};
+
 exports.displayError = function(err) {
   return function() {
     document.getElementById('the-error-message').innerHTML = err;
@@ -65,10 +82,95 @@ function clone(obj) {
   return temp;
 }
 
+// --- Settings <-> URL persistence ---------------------------------------
+// The current menu state is serialized into a `settings` parameter in the URL
+// so that reopening the same link restores the chosen toggles and the set of
+// visible instruments. Visible difficulties are keyed by name
+// ([partName, typeName, diffName]) so a link stays valid across regenerations
+// of the same song. JSON-stringified triples are used as map keys, which is
+// collision-proof regardless of what characters the names contain.
+
+function diffKey(partName, typeName, diffName) {
+  return JSON.stringify([partName, typeName, diffName]);
+}
+
+function serializeMenu() {
+  var visible = [];
+  menuMutable.parts.forEach(function(part) {
+    part.flexParts.forEach(function(fpart) {
+      fpart.difficulties.forEach(function(diff) {
+        if (diff.enabled) visible.push([part.partName, fpart.typeName, diff.diffName]);
+      });
+    });
+  });
+  return {
+    a: menuMutable.autoplay        ? 1 : 0,
+    t: menuMutable.autostart       ? 1 : 0,
+    l: menuMutable.leftyFlip       ? 1 : 0,
+    s: menuMutable.staticVert      ? 1 : 0,
+    b: menuMutable.blackBackground ? 1 : 0,
+    p: menuMutable.preview3D       ? 1 : 0,
+    v: visible
+  };
+}
+
+function applyMenuSettings(state) {
+  if (!state) return;
+  if ('a' in state) menuMutable.autoplay        = !!state.a;
+  if ('t' in state) menuMutable.autostart       = !!state.t;
+  if ('l' in state) menuMutable.leftyFlip       = !!state.l;
+  if ('s' in state) menuMutable.staticVert      = !!state.s;
+  if ('b' in state) menuMutable.blackBackground = !!state.b;
+  if ('p' in state) menuMutable.preview3D       = !!state.p;
+  if (Array.isArray(state.v)) {
+    var enabled = {};
+    state.v.forEach(function(k) {
+      if (Array.isArray(k)) enabled[diffKey(k[0], k[1], k[2])] = true;
+    });
+    menuMutable.parts.forEach(function(part) {
+      part.flexParts.forEach(function(fpart) {
+        fpart.difficulties.forEach(function(diff) {
+          diff.enabled = !!enabled[diffKey(part.partName, fpart.typeName, diff.diffName)];
+        });
+      });
+    });
+  }
+}
+
+function readUrlSettings() {
+  try {
+    var raw = new URLSearchParams(window.location.search).get('settings');
+    if (!raw && window.location.hash) {
+      raw = new URLSearchParams(window.location.hash.replace(/^#/, '')).get('settings');
+    }
+    return raw ? JSON.parse(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+function writeUrlSettings() {
+  var json = JSON.stringify(serializeMenu());
+  try {
+    var qs = new URLSearchParams(window.location.search);
+    qs.set('settings', json);
+    var newUrl = window.location.pathname + '?' + qs.toString() + window.location.hash;
+    window.history.replaceState(null, '', newUrl);
+  } catch (e) {
+    // file:// and some sandboxes reject replaceState on the path; fall back to
+    // the hash fragment, which is always same-document.
+    try {
+      window.location.hash = 'settings=' + encodeURIComponent(json);
+    } catch (e2) { /* give up silently */ }
+  }
+}
+
 exports.fillMenu = function(song) {
   return function(settings) {
     return function() {
       menuMutable = clone(settings);
+      // restore any settings saved in the URL before building the controls
+      applyMenuSettings(readUrlSettings());
       menuImmutable = clone(menuMutable);
       function tag(p,t,f){
         var element = document.createElement(t);
@@ -98,15 +200,19 @@ exports.fillMenu = function(song) {
                 checkbox.addEventListener('change', function(e){
                   menuMutable[key] = e.target.checked;
                   menuImmutable = clone(menuMutable);
+                  writeUrlSettings();
                 });
               });
               label.insertAdjacentHTML('beforeend', ' ' + name);
             });
           });
         }
+        settingsToggle('preview3D', '3D View');
+        settingsToggle('autostart', 'Autoplay');
         settingsToggle('autoplay', 'Enable Bots');
         settingsToggle('leftyFlip', 'Lefty Flip');
         settingsToggle('staticVert', 'Static Instruments');
+        settingsToggle('blackBackground', 'Black Background');
       });
       function setIcon(part, fpart, img) {
         img.src = fpart.typeIconURL;
@@ -133,6 +239,7 @@ exports.fillMenu = function(song) {
                       checkbox.addEventListener('change', function(e){
                         diff.enabled = e.target.checked;
                         menuImmutable = clone(menuMutable);
+                        writeUrlSettings();
                       });
                     });
                     label.insertAdjacentHTML('beforeend', ' ' + diff.diffName);

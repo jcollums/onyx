@@ -202,7 +202,21 @@ function MultiTrackAudio(audioContext, buffers, specs){
   });
 
   self.playFrom = function(t, cb){
-    if (t >= self.duration) {
+    // browsers start the context suspended until a user gesture; nudge it so
+    // autostart (and post-gesture playback) actually produces sound
+    if (audioContext.state === 'suspended') {
+      audioContext.resume();
+    }
+    if (t < self.audio.duration) {
+      var source = audioContext.createBufferSource(audio);
+      source.buffer = audio;
+      source.connect(audioContext.destination);
+      self.stop = function(){
+        source.stop();
+      };
+      source.start(0, t);
+      cb();
+    } else {
       self.stop = function(){};
       cb();
       return;

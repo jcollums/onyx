@@ -354,6 +354,8 @@ data Range
   | RangeG
   | RangeA
 
+derive instance eqRange :: Eq Range
+
 isForeignRange :: Foreign -> F Range
 isForeignRange f = readString f >>= \s -> case s of
   "c" -> pure RangeC

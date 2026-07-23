@@ -1,10 +1,10 @@
-module Draw.Drums (drawDrums, drawDrumsPerspective) where
+module Draw.Drums (drawDrums, drawDrumsPerspective, drawDrumsP) where
 
 import           Prelude
 import           Math               (pow, log)
 
 import           Data.Array         (cons, range, snoc)
-import           Data.Foldable      (for_)
+import           Data.Foldable      (for_, any)
 import           Data.Int           (round, toNumber)
 import           Data.List          as L
 import           Data.Maybe         (Maybe (..), fromMaybe)
@@ -14,10 +14,214 @@ import           Graphics.Canvas    as C
 
 import           Draw.Common        (Draw, drawImage, drawLane, fillRect,
                                      secToNum, setFillStyle, drawBeats, BadgeInfo, drawBadgeVertical)
+import           Draw.Perspective   (perspBox, perspCube, perspLine, strikePadPath, perspBand, clipHighway, perspBandsFromMap, perspColBandsFromMap)
 import           Images
 import           OnyxMap            as Map
 import           Song               (DrumMode (..), Drums (..), Gem (..))
 import           Style              (customize)
+
+-- | Drawer-shaped wrapper: lays out the perspective drum highway in this
+-- | track's column (so it composes with the other 3D tracks left-to-right).
+drawDrumsP :: Drums -> BadgeInfo -> Int -> Draw Int
+drawDrumsP (Drums drums) badge targetX stuff = do
+  let ctx = stuff.context
+      perspWidth = stuff.track3DWidth
+      p = perspBox targetX perspWidth stuff.track3DTop stuff.maxY 0.78 stuff.time
+      rect = p.rect
+      bottomY = rect.y + rect.height
+      numLanes = case drums.mode of
+        Drums5 -> 5
+        _      -> 4
+      nLanes = toNumber numLanes
+      handed i = if stuff.app.settings.leftyFlip then numLanes - 1 - i else i
+      -- normalized edges (0 left rail .. 1 right rail) of lane i, with a 0.03 inset each side
+      laneBounds i = let h = handed i in { l: toNumber h / nLanes + 0.03, r: toNumber (h + 1) / nLanes - 0.03 }
+      kickColor = case drums.mode of
+        Drums5 -> "#b14fd6" -- purple in 5-lane mode
+        _      -> "#e8ad19" -- orange otherwise
+      energyFill = "#6cf7c6"
+      -- Every drum gem (toms, cymbals, hi-hat variants, rimshot) collapses onto
+      -- one of the colour lanes: 0 red/snare, 1 yellow, 2 blue, 3 (5-lane) orange,
+      -- last lane green. Kick is -1 — it has no lane and draws full-width.
+      gemLane g = case g of
+        Red      -> 0
+        Rimshot  -> 0
+        YTom     -> 1
+        YCym     -> 1
+        HHOpen   -> 1
+        HHSizzle -> 1
+        HHPedal  -> 1
+        BTom     -> 2
+        BCym     -> 2
+        OCym     -> 3
+        GTom     -> numLanes - 1
+        GCym     -> numLanes - 1
+        Kick     -> -1
+      gemColor g = case g of
+        Red      -> "#e55050"
+        Rimshot  -> "#e55050"
+        YTom     -> "#e1ea2c"
+        YCym     -> "#e1ea2c"
+        HHOpen   -> "#e1ea2c"
+        HHSizzle -> "#e1ea2c"
+        HHPedal  -> "#e1ea2c"
+        BTom     -> "#2c8eea"
+        BCym     -> "#2c8eea"
+        OCym     -> "#e8ad19"
+        GTom     -> "#51e84e"
+        GCym     -> "#51e84e"
+        Kick     -> kickColor
+      isCymbal g = case g of
+        YCym     -> true
+        BCym     -> true
+        GCym     -> true
+        OCym     -> true
+        HHOpen   -> true
+        HHSizzle -> true
+        HHPedal  -> true
+        _        -> false
+      targetLanes = if numLanes == 5
+        then [ Tuple 0 "#e55050", Tuple 1 "#e1ea2c", Tuple 2 "#2c8eea", Tuple 3 "#e8ad19", Tuple 4 "#51e84e" ]
+        else [ Tuple 0 "#e55050", Tuple 1 "#e1ea2c", Tuple 2 "#2c8eea", Tuple 3 "#51e84e" ]
+      isEnergyAt secs = case Map.lookupLE secs drums.energy of
+        Just { value: b } -> b
+        Nothing           -> false
+  C.save ctx
+  clipHighway ctx p
+  -- highway floor (trapezoid)
+  let topR = p.railingsX rect.y
+      botR = p.railingsX bottomY
+  C.setFillStyle ctx "rgb(38,38,50)"
+  C.beginPath ctx
+  C.moveTo ctx botR.left bottomY
+  C.lineTo ctx topR.left rect.y
+  C.lineTo ctx topR.right rect.y
+  C.lineTo ctx botR.right bottomY
+  C.closePath ctx
+  C.fill ctx
+  -- lane dividers
+  C.setStrokeStyle ctx "rgb(72,72,92)"
+  C.setLineWidth ctx 1.0
+  for_ (range 1 (numLanes - 1)) \i -> perspLine ctx p
+    { x: toNumber i / nLanes, y: 0.0, z: p.minSecs }
+    { x: toNumber i / nLanes, y: 0.0, z: p.maxSecs }
+  -- rails
+  C.setStrokeStyle ctx "rgb(150,151,170)"
+  C.setLineWidth ctx 2.0
+  for_ [0.0, 1.0] \x -> perspLine ctx p
+    { x: x, y: 0.0, z: p.minSecs }
+    { x: x, y: 0.0, z: p.maxSecs }
+  -- solo highlight
+  perspBandsFromMap ctx p drums.solo "rgba(91,137,185,0.3)"
+  -- freeform lanes (trill/tremolo/roll, and BRE): grey band on the floor under
+  -- the notes, matching 2D's drawLane (each gem's lane unioned with the BRE)
+  let laneGems = [Red, Rimshot, YTom, YCym, HHOpen, HHSizzle, HHPedal, BTom, BCym, OCym, GTom, GCym]
+  for_ laneGems \g -> when (gemLane g >= 0) do
+    let b = laneBounds (gemLane g)
+        thisLane = Map.union drums.bre $ fromMaybe Map.empty $ Map.lookup g drums.lanes
+    perspColBandsFromMap ctx p b.l b.r thisLane customize.freeformLane
+  -- strike line
+  let strikeL = p.xyzToRender { x: 0.0, y: 0.0, z: stuff.time }
+      strikeR = p.xyzToRender { x: 1.0, y: 0.0, z: stuff.time }
+  C.setStrokeStyle ctx "rgb(220,220,235)"
+  C.setLineWidth ctx 2.0
+  C.beginPath ctx
+  C.moveTo ctx strikeL.x strikeL.y
+  C.lineTo ctx strikeR.x strikeR.y
+  C.stroke ctx
+  -- strike-zone depth band (the region the pads occupy). zNear is its near
+  -- (bottom) edge, zFar its far (top) edge; depth matches strikePadPath's fixed
+  -- 5-lane-equivalent height, so it frames the pads exactly.
+  let zoneHalf = ((1.0 / 5.0) - 0.08) / 2.0 * p.strikeWidth
+      zNear = p.yToSecs (p.strikeY + zoneHalf) -- closer to viewer (bottom)
+      zFar  = p.yToSecs (p.strikeY - zoneHalf) -- toward horizon (top)
+      ztl = p.xyzToRender { x: 0.0, y: 0.0, z: zFar }
+      ztr = p.xyzToRender { x: 1.0, y: 0.0, z: zFar }
+      zbl = p.xyzToRender { x: 0.0, y: 0.0, z: zNear }
+      zbr = p.xyzToRender { x: 1.0, y: 0.0, z: zNear }
+      -- is the kick being auto-hit right now? (a kick note within the last 0.1s)
+      kickHitting = stuff.app.settings.autoplay &&
+        any (\(Tuple _ gems) -> any (\g -> gemLane g < 0) gems)
+            (Map.doTupleArray (Map.zoomAscDo (stuff.time <> Seconds (-0.1)) stuff.time drums.notes))
+  -- kick auto-hit: light the whole strike zone orange, drawn UNDER the pads so
+  -- the area the strike line occupies flashes but the coloured pads stay on top
+  when kickHitting $ perspBand ctx p zNear zFar "rgba(232,173,25,0.7)"
+  -- fret targets: flat pads on the floor at the strike, sized to look square
+  C.setStrokeStyle ctx "black"
+  C.setLineWidth ctx 1.0
+  for_ targetLanes \(Tuple i color) -> do
+    let b = laneBounds i
+    C.setFillStyle ctx color
+    strikePadPath ctx p b.l b.r
+    C.fill ctx
+    C.stroke ctx
+  -- orange highlight lines bracketing the strike zone (far/top + near/bottom edge)
+  C.setStrokeStyle ctx "#e8ad19"
+  C.setLineWidth ctx 2.0
+  C.beginPath ctx
+  C.moveTo ctx ztl.x ztl.y
+  C.lineTo ctx ztr.x ztr.y
+  C.stroke ctx
+  C.beginPath ctx
+  C.moveTo ctx zbl.x zbl.y
+  C.lineTo ctx zbr.x zbr.y
+  C.stroke ctx
+  -- notes
+  Map.zoomDescDo p.minSecs p.maxSecs drums.notes \secs gems -> do
+    let futureSecs = secToNum $ secs <> negateDuration stuff.time
+        energy = isEnergyAt secs
+    if stuff.app.settings.autoplay && futureSecs <= 0.0
+      then when ((-0.1) < futureSecs) $ for_ gems \g -> when (gemLane g >= 0) do
+        -- light the struck lane's pad white (the kick flash is the orange
+        -- strike-zone band drawn under the pads above)
+        C.setFillStyle ctx "rgba(255,255,255,0.55)"
+        let b = laneBounds (gemLane g)
+        strikePadPath ctx p b.l b.r
+        C.fill ctx
+      else for_ gems \g -> do
+        C.setStrokeStyle ctx "black"
+        C.setLineWidth ctx 1.5
+        C.setFillStyle ctx (if energy then energyFill else gemColor g)
+        -- kick has no lane: a low (0.045) full-width bar; everything else is a
+        -- lane-wide cube, ±0.012 s thick in z (so it has front/back faces)
+        if gemLane g < 0
+          then perspCube ctx p { x1: 0.04, x2: 0.96, y1: 0.045, y2: 0.0, z1: secs <> Seconds (-0.012), z2: secs <> Seconds 0.012 }
+          else let b = laneBounds (gemLane g)
+                   noteH = 0.09             -- height of a normal note
+                   cymbalCubeH = 0.072      -- cymbal base cube (shorter than a note)
+                   cubeH = if isCymbal g then cymbalCubeH else noteH
+               in do
+                  perspCube ctx p { x1: b.l, x2: b.r, y1: cubeH, y2: 0.0, z1: secs <> Seconds (-0.012), z2: secs <> Seconds 0.012 }
+                  -- Cymbal marker: a white triangle on the cube's top face (toms
+                  -- get a plain cube). Apex sits 0.038 above the cube top, base
+                  -- half-width 0.27 of the lane — i.e. a spike pointing up.
+                  when (isCymbal g) do
+                    let midX = (b.l + b.r) / 2.0
+                        halfBase = (b.r - b.l) * 0.27
+                        apex  = p.xyzToRender { x: midX, y: cymbalCubeH + 0.038, z: secs }
+                        baseL = p.xyzToRender { x: midX - halfBase, y: cymbalCubeH, z: secs }
+                        baseR = p.xyzToRender { x: midX + halfBase, y: cymbalCubeH, z: secs }
+                    C.setFillStyle ctx "rgba(255,255,255,0.9)"
+                    C.setStrokeStyle ctx "black"
+                    C.setLineWidth ctx 1.0
+                    C.beginPath ctx
+                    C.moveTo ctx apex.x apex.y
+                    C.lineTo ctx baseL.x baseL.y
+                    C.lineTo ctx baseR.x baseR.y
+                    C.closePath ctx
+                    C.fill ctx
+                    C.stroke ctx
+  -- fade the far (top) end of the highway into the background (matches the app
+  -- background colour — black when that setting is on, otherwise 54,59,123)
+  let bgFade = if stuff.app.settings.blackBackground then "16,16,22" else "54,59,123"
+  fadeGrad <- C.createLinearGradient ctx { x0: rect.x, y0: rect.y, x1: rect.x, y1: rect.y + rect.height * 0.30 }
+  C.addColorStop fadeGrad 0.0 ("rgba(" <> bgFade <> ",1.0)")
+  C.addColorStop fadeGrad 1.0 ("rgba(" <> bgFade <> ",0.0)")
+  C.setGradientFillStyle ctx fadeGrad
+  C.fillRect ctx { x: rect.x, y: rect.y, width: rect.width, height: rect.height * 0.30 }
+  C.restore ctx
+  drawBadgeVertical badge targetX perspWidth stuff
+  pure $ targetX + perspWidth + customize.marginWidth
 
 drawDrumsPerspective :: Drums -> C.Rectangle -> Number -> Draw Int
 drawDrumsPerspective (Drums drums) rect horizonY stuff = do
