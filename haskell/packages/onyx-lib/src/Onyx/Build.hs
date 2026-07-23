@@ -585,17 +585,55 @@ shakeBuild audioDirs yamlPathRel extraTargets buildables = do
                 }
           makeReaperShake tunings (gen "notes.mid") tempo allPlanAudio out
 
-        dir </> "web/song.js" %> \out -> do
-          let json = dir </> "display.json"
-          s <- shk $ readFile' json
-          let s' = reverse $ dropWhile isSpace $ reverse $ dropWhile isSpace s
-              js = "window.onyxSong = " ++ s' ++ ";\n"
-          liftIO $ writeFile out js
+        let writeOnyxSongJs out = do
+              let json = dir </> "display.json"
+              s <- shk $ readFile' json
+              let s' = reverse $ dropWhile isSpace $ reverse $ dropWhile isSpace s
+                  js = "window.onyxSong = " ++ s' ++ ";\n"
+              liftIO $ writeFile out js
+            -- Embedded-audio index.html loads audio.js, which document.writes
+            -- whichever base64 blob (audio-ogg.js / audio-mp3.js) the browser
+            -- can play. Kept as a generated file (rather than a static www
+            -- asset) so the external variant below can swap it out cleanly.
+            embeddedAudioJs = concat
+              [ "(function(){\n"
+              , "  var testAudio = document.createElement('audio');\n"
+              , "  if (testAudio.canPlayType && testAudio.canPlayType('audio/ogg').replace(/no/, '')) {\n"
+              , "    document.write('<script src=\"audio-ogg.js\"><\\/script>');\n"
+              , "  } else {\n"
+              , "    document.write('<script src=\"audio-mp3.js\"><\\/script>');\n"
+              , "  }\n"
+              , "})();\n"
+              ]
+            -- Manifest for the --audio-external player: reference the extracted
+            -- original audio as a real file instead of embedding a pre-mixed
+            -- base64 render. The player fetches it and reproduces the pan/vol
+            -- mix live (see MultiTrackAudio in player/src/Audio.js), so a
+            -- MoggPlan needs no stereo mix or re-encode — just the demuxed
+            -- multichannel ogg. Crowd channels are muted (vol -99) to match the
+            -- noCrowd rendering in everything.wav below.
+            audioManifestJs = let
+                  crowdChannels = case plan of
+                    MoggPlan     x -> x.crowd
+                    StandardPlan _ -> []
+                  chan (i, pan, vol) = concat
+                    [ "{\"pan\":", show (pan :: Double)
+                    , ",\"vol\":", show ((if i `elem` crowdChannels then -99 else vol) :: Double), "}"
+                    ]
+                  channelsJs = case plan of
+                    MoggPlan     x -> "[" ++ intercalate "," (map chan $ zip3 [(0 :: Int) ..] x.pans x.vols) ++ "]"
+                    -- StandardPlan external mode reuses the pre-mixed stereo
+                    -- render, so its channels map straight to L/R at unity gain.
+                    StandardPlan _ -> "[{\"pan\":-1.0,\"vol\":0.0},{\"pan\":1.0,\"vol\":0.0}]"
+              in "window.onyxAudio = {\"sources\":[{\"url\":\"audio.ogg\",\"channels\":" ++ channelsJs ++ "}]};\n"
+        dir </> "web/song.js" %> \out -> writeOnyxSongJs out
+        dir </> "web/audio.js" %> \out -> liftIO $ writeFile out embeddedAudioJs
         phony (dir </> "web") $ do
           stackIO $ Dir.createDirectoryIfMissing True $ dir </> "web"
           stackIO webDisplay >>= (`copyDirRecursive` (dir </> "web"))
           shk $ need
-            [ dir </> "web/audio-mp3.js"
+            [ dir </> "web/audio.js"
+            , dir </> "web/audio-mp3.js"
             , dir </> "web/audio-ogg.js"
             , dir </> "web/song.js"
             ]
@@ -605,6 +643,28 @@ shakeBuild audioDirs yamlPathRel extraTargets buildables = do
             shk $ need [audio]
             bs <- stackIO $ BL.readFile audio
             stackIO $ BL.writeFile out $ "window.audioBin = \"" <> B64.encode bs <> "\";\n"
+
+        -- External-audio player variant (onyx web-player --audio-external).
+        -- Ships the original audio as a real file plus a manifest, instead of a
+        -- base64-embedded pre-mixed render. For a MoggPlan this is just the
+        -- demuxed multichannel ogg (no stereo mix, no re-encode); the browser
+        -- reproduces the mix. Carbon uses this to build previews on demand.
+        dir </> "web-ext/song.js" %> \out -> writeOnyxSongJs out
+        dir </> "web-ext/audio.js" %> \out -> liftIO $ writeFile out audioManifestJs
+        dir </> "web-ext/audio.ogg" %> \out -> do
+          let audio = case plan of
+                MoggPlan     _ -> dir </> "audio.ogg"         -- demuxed mogg, not re-encoded
+                StandardPlan _ -> dir </> "preview-audio.ogg" -- no mogg; use the stereo render
+          shk $ need [audio]
+          shk $ copyFile' audio out
+        phony (dir </> "web-ext") $ do
+          stackIO $ Dir.createDirectoryIfMissing True $ dir </> "web-ext"
+          stackIO webDisplay >>= (`copyDirRecursive` (dir </> "web-ext"))
+          shk $ need
+            [ dir </> "web-ext/audio.js"
+            , dir </> "web-ext/audio.ogg"
+            , dir </> "web-ext/song.js"
+            ]
 
         dir </> "everything.wav" %> \out -> case plan of
           MoggPlan x -> do

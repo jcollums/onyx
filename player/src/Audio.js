@@ -164,9 +164,37 @@ var b64 = (function(){
   };
 })();
 
-function AudioHandle(audioContext, audio){
+// Mixing model — a direct port of Onyx.Audio.applyPansVols (Onyx/Audio.hs).
+// Each channel of each source is placed into the stereo field with
+// constant-power panning and a decibel volume, then all channels are summed.
+// Replicating this in the browser is what lets the web player consume the
+// ORIGINAL multichannel audio (a decrypted mogg, or several separated stems)
+// instead of a single pre-mixed stereo file baked at export time.
+
+// Constant power panning: http://dsp.stackexchange.com/a/21736
+// pan is -1 (hard left) .. 0 (center) .. 1 (hard right).
+function stereoPanRatios(pan){
+  var theta = pan * (Math.PI / 4);
+  var k = Math.SQRT1_2; // sqrt(2)/2
+  return { l: k * (Math.cos(theta) - Math.sin(theta)), r: k * (Math.cos(theta) + Math.sin(theta)) };
+}
+
+// vol is in decibels; convert to a linear amplitude ratio.
+function volRatio(volDB){
+  return Math.pow(10, volDB / 20);
+}
+
+// buffers: array of decoded AudioBuffers (parallel to specs).
+// specs: array of per-source channel specs; each is an array of {pan, vol}
+//   whose length matches that source's channel count. A null/mismatched spec
+//   falls back to a straight connect (best effort) so audio never goes silent.
+function MultiTrackAudio(audioContext, buffers, specs){
   var self = this;
-  self.audio = audio;
+  self.audioContext = audioContext;
+  self.buffers = buffers;
+  self.specs = specs;
+  self.duration = buffers.reduce(function(m, b){ return Math.max(m, b.duration); }, 0);
+  self.stop = function(){};
 
   // fix for ios safari
   window.addEventListener('touchstart', function(){
@@ -174,22 +202,65 @@ function AudioHandle(audioContext, audio){
   });
 
   self.playFrom = function(t, cb){
-    if (t < self.audio.duration) {
-      var source = audioContext.createBufferSource(audio);
-      source.buffer = audio;
-      source.connect(audioContext.destination);
-      self.stop = function(){
-        source.stop();
-      };
-      source.start(0, t);
-      cb();
-    } else {
+    if (t >= self.duration) {
       self.stop = function(){};
       cb();
+      return;
     }
+
+    // One stereo merger for the whole mix; every source's channels fan into it.
+    var merger = audioContext.createChannelMerger(2);
+    merger.connect(audioContext.destination);
+
+    var sources = [];
+    for (var s = 0; s < self.buffers.length; s++) {
+      var buf = self.buffers[s];
+      var spec = self.specs[s];
+      var node = audioContext.createBufferSource();
+      node.buffer = buf;
+      var nch = buf.numberOfChannels;
+      if (spec && spec.length === nch) {
+        var splitter = audioContext.createChannelSplitter(nch);
+        node.connect(splitter);
+        for (var c = 0; c < nch; c++) {
+          var ratios = stereoPanRatios(spec[c].pan);
+          var v = volRatio(spec[c].vol);
+          var gl = audioContext.createGain();
+          gl.gain.value = ratios.l * v;
+          var gr = audioContext.createGain();
+          gr.gain.value = ratios.r * v;
+          splitter.connect(gl, c);
+          gl.connect(merger, 0, 0);
+          splitter.connect(gr, c);
+          gr.connect(merger, 0, 1);
+        }
+      } else {
+        // Unexpected channel count (e.g. the browser downmixed a multichannel
+        // decode): connect straight to the destination so it still plays.
+        node.connect(audioContext.destination);
+      }
+      sources.push(node);
+    }
+
+    self.stop = function(){
+      sources.forEach(function(node){
+        try { node.stop(); } catch (e) { /* already stopped */ }
+      });
+    };
+
+    // Start every source at the same context time so the stems stay
+    // sample-synchronized; each begins at offset t within its own buffer.
+    var when = audioContext.currentTime;
+    sources.forEach(function(node){ node.start(when, t); });
+    cb();
   };
 }
 
+// Build a MultiTrackAudio from window.onyxAudio (external manifest) when
+// present, otherwise from window.audioBin (the embedded base64 stereo file).
+// The embedded file is already a pre-mixed stereo render, so it maps to a
+// single source whose two channels are hard-panned L/R at unity gain — the
+// identity case of the mix above.
 exports.loadAudio = function(cb){
   return function(){
     var AudioContext = window.AudioContext // Default
@@ -197,13 +268,55 @@ exports.loadAudio = function(cb){
       || false;
     var audioContext = new AudioContext();
 
-    var u8array = b64.toByteArray(window.audioBin);
-    // note: can't use the promise version because Safari
-    audioContext.decodeAudioData(u8array.buffer, function(audioBuffer){
-      cb(new AudioHandle(audioContext, audioBuffer))();
-    }, function(){
-      // audio loading failed
-    });
+    if (window.onyxAudio && window.onyxAudio.sources) {
+      var manifest = window.onyxAudio.sources;
+      var decoded = new Array(manifest.length);
+      var remaining = manifest.length;
+
+      var finish = function(){
+        // Compact successes, keeping each buffer paired with its spec.
+        var buffers = [];
+        var specs = [];
+        for (var i = 0; i < manifest.length; i++) {
+          if (decoded[i]) {
+            buffers.push(decoded[i]);
+            specs.push(manifest[i].channels);
+          }
+        }
+        cb(new MultiTrackAudio(audioContext, buffers, specs))();
+      };
+
+      if (remaining === 0) { finish(); return; }
+
+      var settle = function(){ if (--remaining === 0) finish(); };
+      manifest.forEach(function(source, i){
+        fetch(source.url).then(function(resp){
+          return resp.arrayBuffer();
+        }).then(function(arrayBuffer){
+          // note: the callback form, not the promise form, for Safari
+          audioContext.decodeAudioData(arrayBuffer, function(audioBuffer){
+            decoded[i] = audioBuffer;
+            settle();
+          }, function(){
+            settle(); // one source failed to decode — mix the rest
+          });
+        }).catch(function(){
+          settle(); // one source failed to load — mix the rest
+        });
+      });
+    } else {
+      var u8array = b64.toByteArray(window.audioBin);
+      // note: can't use the promise version because Safari
+      audioContext.decodeAudioData(u8array.buffer, function(audioBuffer){
+        cb(new MultiTrackAudio(
+          audioContext,
+          [audioBuffer],
+          [[{ pan: -1, vol: 0 }, { pan: 1, vol: 0 }]]
+        ))();
+      }, function(){
+        // audio loading failed
+      });
+    }
   };
 };
 

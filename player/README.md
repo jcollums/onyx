@@ -17,8 +17,21 @@ The `www/` contents are then stored inside the `onyx` executable
 
 `onyx` performs the initial work of processing the audio and MIDI into a convenient form,
 and then spits out a self-contained folder for a song's preview app.
-This folder contains:
 
-* everything from `www/` (including `app.min.js`)
-* `preview-audio.ogg` and `preview-audio.mp3`, the rendered audio
-* `song.js`, the actual note data
+`index.html` loads `song.js` (the note data) and `audio.js` (which declares the
+song's audio), then `app.min.js`. There are two audio modes:
+
+* **Embedded** (default). `audio.js` picks and pulls in `audio-ogg.js` or
+  `audio-mp3.js` — each the pre-mixed stereo render base64-encoded into a
+  `window.audioBin`. Self-contained, works from `file://`, but bakes a
+  per-song transcoded copy of the audio into the output.
+* **External** (`onyx web-player --audio-external`). `audio.js` is instead a
+  `window.onyxAudio` manifest listing external audio files and their per-channel
+  pan/vol. The player fetches them and reproduces the mix live (see
+  `MultiTrackAudio` in `src/Audio.js`), so a MoggPlan ships just the demuxed
+  multichannel `audio.ogg` — no stereo mix, no re-encode. Needs a real origin
+  (served over http/preview://, not `file://`) since it fetches the audio.
+
+So an embedded-mode folder contains `song.js`, `audio.js`, `audio-ogg.js`,
+`audio-mp3.js`, and everything from `www/`; an external-mode folder contains
+`song.js`, `audio.js`, `audio.ogg`, and everything from `www/`.

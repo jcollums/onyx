@@ -13,13 +13,13 @@
   </body>
   <script language="javascript" src="customize.js"></script>
   <script language="javascript" src="song.js"></script>
-  <script type="text/javascript">
-    var testAudio = document.createElement('audio');
-    if (testAudio.canPlayType && testAudio.canPlayType('audio/ogg').replace(/no/, '')) {
-      document.write('<script src="audio-ogg.js"><\/script>');
-    } else {
-      document.write('<script src="audio-mp3.js"><\/script>');
-    }
-  </script>
+  <!-- audio.js declares the audio for this song. The build emits one of two
+       shapes: the default embedded build ships the static audio.js below, which
+       picks and pulls in audio-ogg.js / audio-mp3.js (each a base64 blob); the
+       `--audio-external` build overwrites audio.js with `window.onyxAudio`, a
+       manifest of external audio files the player fetches and mixes live. Kept
+       parser-blocking (no defer) so its document.write, if any, runs before the
+       deferred app.min.js reads the audio. -->
+  <script language="javascript" src="audio.js"></script>
   <script language="javascript" src="app.min.js" defer></script>
 </html>

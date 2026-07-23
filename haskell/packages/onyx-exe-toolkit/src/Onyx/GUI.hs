@@ -1328,7 +1328,7 @@ launchWindow sink makeMenuBar proj song maybeAudio albumArt isRB = mdo
             Just f  -> do
               proj' <- fullProjModify [] proj
               let task = do
-                    tmp <- buildPlayer Nothing proj'
+                    tmp <- buildPlayer Nothing False proj'
                     copyDirRecursive tmp f
                     return [f]
               sink $ EventOnyx $ startTasks [("Build web preview", task)]
@@ -3794,7 +3794,7 @@ launchBatch sink makeMenuBar startFiles = mdo
         startTasks $ zip (map impPath files) $ flip map files $ \f -> doImport f $ \proj -> do
           let dout = settings proj
           proj' <- stackIO $ filterParts (projectSongYaml proj) >>= saveProject proj
-          tmp <- buildPlayer Nothing proj'
+          tmp <- buildPlayer Nothing False proj'
           copyDirRecursive tmp dout
           return [dout]
       return tab

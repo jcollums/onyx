@@ -815,15 +815,21 @@ makeGH2DIY gh2 proj dout = do
     -- TODO also mention loading tip in locale.dtb?
     ]
 
-buildPlayer :: (MonadIO m) => Maybe T.Text -> Project -> StackTraceT (QueueLog m) FilePath
-buildPlayer mplan proj = do
+-- | Builds the web player for a project. When @audioExternal@ is set, the
+-- player references the extracted original audio as external files plus a
+-- manifest (the @web-ext@ target) instead of embedding a pre-mixed base64
+-- render (the default @web@ target). External mode skips the stereo mix/encode
+-- for MoggPlans, which is what Carbon uses to generate previews on demand.
+buildPlayer :: (MonadIO m) => Maybe T.Text -> Bool -> Project -> StackTraceT (QueueLog m) FilePath
+buildPlayer mplan audioExternal proj = do
   planName <- case mplan of
     Just planName -> return planName
     Nothing       -> case HM.toList (projectSongYaml proj).plans of
       [(planName, _)] -> return planName
       []              -> fatal "Project has no audio plans"
       _ : _ : _       -> fatal "Project has more than 1 audio plan"
-  shakeBuild1 proj [] $ "gen/plan" </> T.unpack planName </> "web"
+  let target = if audioExternal then "web-ext" else "web"
+  shakeBuild1 proj [] $ "gen/plan" </> T.unpack planName </> target
 
 choosePlan :: (Monad m) => Maybe T.Text -> Project -> StackTraceT m T.Text
 choosePlan (Just plan) _    = return plan

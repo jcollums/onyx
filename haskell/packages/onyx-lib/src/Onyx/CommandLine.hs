@@ -508,7 +508,7 @@ commands =
   , Command
     { commandWord = "web-player"
     , commandDesc = "Create a web browser chart playback app."
-    , commandUsage = "onyx web-player (song) [--to folder]"
+    , commandUsage = "onyx web-player (song) [--to folder] [--audio-external]"
     , commandList = True
     , commandRun = \files opts -> do
       fpath <- case files of
@@ -516,7 +516,7 @@ commands =
         [x] -> return x
         _   -> fatal "Expected 0 or 1 files/folders"
       proj <- openProject (optIndex opts) fpath
-      player <- buildPlayer (getMaybePlan opts) proj
+      player <- buildPlayer (getMaybePlan opts) (elem OptAudioExternal opts) proj
       case projectRelease proj of
         Nothing -> return [player </> "index.html"] -- onyx project, return folder directly
         Just _ -> do
@@ -1908,6 +1908,7 @@ optDescrs =
   , Option "h?" ["help"           ] (NoArg  OptHelp                           ) ""
   , Option []   ["crypt"          ] (NoArg  OptCrypt                          ) ""
   , Option []   ["bin-sources"    ] (NoArg  OptBinSources                     ) ""
+  , Option []   ["audio-external" ] (NoArg  OptAudioExternal                  ) ""
   ] where
     readGame = \case
       "rb3"   -> GameRB3
@@ -1939,6 +1940,7 @@ data OnyxOption
   | OptHelp
   | OptCrypt
   | OptBinSources
+  | OptAudioExternal
   deriving (Eq, Ord, Show)
 
 applyMidiFunction
