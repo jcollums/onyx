@@ -21,5 +21,10 @@
        parser-blocking (no defer) so its document.write, if any, runs before the
        deferred app.min.js reads the audio. -->
   <script language="javascript" src="audio.js"></script>
+  <!-- WASM Ogg Vorbis decoder: the player uses it to decode multichannel
+
+       mogg audio that some hosts (notably Electron ffmpeg) cannot. -->
+
+  <script language="javascript" src="ogg-vorbis-decoder.min.js" defer></script>
   <script language="javascript" src="app.min.js" defer></script>
 </html>

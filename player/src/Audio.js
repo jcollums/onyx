@@ -207,16 +207,7 @@ function MultiTrackAudio(audioContext, buffers, specs){
     if (audioContext.state === 'suspended') {
       audioContext.resume();
     }
-    if (t < self.audio.duration) {
-      var source = audioContext.createBufferSource(audio);
-      source.buffer = audio;
-      source.connect(audioContext.destination);
-      self.stop = function(){
-        source.stop();
-      };
-      source.start(0, t);
-      cb();
-    } else {
+    if (t >= self.duration) {
       self.stop = function(){};
       cb();
       return;
@@ -270,6 +261,42 @@ function MultiTrackAudio(audioContext, buffers, specs){
   };
 }
 
+// Decode an Ogg Vorbis file (ArrayBuffer) into an AudioBuffer via the bundled
+// WASM decoder, returning a Promise<AudioBuffer>. This exists because the host's
+// NATIVE decoder can't always handle MULTICHANNEL Ogg Vorbis: notably Electron's
+// bundled ffmpeg fails to decode the 9–14 channel streams a Rock Band mogg
+// demuxes to (both decodeAudioData and <audio> reject them), while desktop
+// Chrome's ffmpeg accepts them. The WASM decoder (libvorbis) decodes any channel
+// count, so we decode to raw per-channel PCM and build the AudioBuffer ourselves,
+// then mix per-channel exactly as before. Falls back to the platform decoder when
+// the WASM lib isn't present (e.g. a standalone embedded build), which is fine
+// for the stereo content that path serves.
+function decodeOggVorbis(audioContext, arrayBuffer){
+  var pkg = window['ogg-vorbis-decoder'];
+  var Decoder = pkg && pkg.OggVorbisDecoder;
+  if (!Decoder) {
+    return audioContext.decodeAudioData(arrayBuffer.slice(0));
+  }
+  var decoder = new Decoder();
+  return decoder.ready.then(function(){
+    return decoder.decode(new Uint8Array(arrayBuffer));
+  }).then(function(result){
+    try { decoder.free(); } catch (e) { /* already freed */ }
+    var channels = result.channelData;
+    var frames = result.samplesDecoded;
+    if (!channels || !channels.length || !frames) {
+      throw new Error('empty vorbis decode');
+    }
+    var buffer = audioContext.createBuffer(channels.length, frames, result.sampleRate);
+    for (var c = 0; c < channels.length; c++) {
+      // The decoder may pad the channel arrays past samplesDecoded; copy only
+      // the valid frames so the AudioBuffer length matches the real audio.
+      buffer.copyToChannel(channels[c].subarray(0, frames), c);
+    }
+    return buffer;
+  });
+}
+
 // Build a MultiTrackAudio from window.onyxAudio (external manifest) when
 // present, otherwise from window.audioBin (the embedded base64 stereo file).
 // The embedded file is already a pre-mixed stereo render, so it maps to a
@@ -307,15 +334,12 @@ exports.loadAudio = function(cb){
         fetch(source.url).then(function(resp){
           return resp.arrayBuffer();
         }).then(function(arrayBuffer){
-          // note: the callback form, not the promise form, for Safari
-          audioContext.decodeAudioData(arrayBuffer, function(audioBuffer){
-            decoded[i] = audioBuffer;
-            settle();
-          }, function(){
-            settle(); // one source failed to decode — mix the rest
-          });
+          return decodeOggVorbis(audioContext, arrayBuffer);
+        }).then(function(audioBuffer){
+          decoded[i] = audioBuffer;
+          settle();
         }).catch(function(){
-          settle(); // one source failed to load — mix the rest
+          settle(); // one source failed to load or decode — mix the rest
         });
       });
     } else {
