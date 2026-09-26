@@ -41,6 +41,7 @@ type Settings =
       , typeIcon :: ImageID
       , typeIconURL :: String
       , typeVertical :: Boolean
+      , typeWidth :: Int -- ^ native width of the flat chart, for narrow-screen centering
       , difficulties :: Array
         { diffName :: String
         , enabled :: Boolean

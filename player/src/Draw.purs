@@ -3,7 +3,7 @@ module Draw (draw, getWindowDims, numMod, _M, _B) where
 import           Prelude
 
 import           Control.MonadZero  (guard)
-import           Data.Array         (length, uncons)
+import           Data.Array         (head, length, uncons)
 import           Data.Foldable      (for_)
 import           Data.Int           (round, toNumber)
 import           Data.Maybe         (Maybe (..))
@@ -21,12 +21,14 @@ import           Song               (Song (..))
 import           Style              (customize)
 
 foreign import getWindowDims :: Effect {width :: Number, height :: Number}
+foreign import isNarrowScreen :: Effect Boolean
 
 foreign import numMod :: Number -> Number -> Number
 
 draw :: Draw Unit
 draw stuff = do
   dims@{width: windowW, height: windowH} <- getWindowDims
+  narrow <- isNarrowScreen
   cdims <- C.getCanvasDimensions stuff.canvas
   when (cdims /= dims) (C.setCanvasDimensions stuff.canvas dims)
   setFillStyle (if stuff.app.settings.blackBackground then "rgb(16,16,22)" else customize.background) stuff
@@ -47,10 +49,14 @@ draw stuff = do
       -- with no vocals, still leave a gap one vocal-height tall at the top
       highwayTop3D = max 180 (numHoriz3D * (180 + _M) + numHoriz3D * 180)
       -- divide the remaining width so the highways fill the window
-      startX3D = _M + _B + _M
-      avail3D = round windowW - startX3D - _M
+      sidebarRight = _M + _B + _M
+      availableTrackWidth = max 1 (round windowW - sidebarRight - _M)
+      startX3D = if narrow
+        then sidebarRight + (availableTrackWidth - colW3D) / 2
+        else sidebarRight
+      avail3D = availableTrackWidth
       w3D = if numVert3D <= 0 then 230 else (avail3D - (numVert3D - 1) * _M) / numVert3D
-      colW3D = max 80 w3D
+      colW3D = if narrow then min 280 (max 1 w3D) else max 80 w3D
       -- the highways are bottom-anchored and (for narrow columns) shorter than the
       -- available height, so the overlay anchors to the actual box top — the same
       -- geometry the drawers use — to sit just above the highways, not at the
@@ -91,8 +97,36 @@ draw stuff = do
         guard $ vert == fpart.typeVertical
         let Drawer d = diff.draw
         pure \i -> d {name: part.partName, icon: fpart.typeIcon, difficulty: diff.diffName} i someStuff
-      drawNonVocals = drawSubset true (_M + _B + _M)
-      drawVocals = drawSubset false 0
+      -- Flat charts use fixed pixel widths. On a phone, center the sole visible
+      -- chart in the space to the right of the timeline and scale only if needed.
+      mobileWidth = case head do
+        part <- stuff.app.settings.parts
+        fpart <- part.flexParts
+        diff <- fpart.difficulties
+        guard $ diff.enabled && fpart.typeVertical
+        pure fpart.typeWidth
+        of
+          Just w -> w
+          Nothing -> 1
+      mobileScale = min 1.0 (toNumber availableTrackWidth / toNumber mobileWidth)
+      mobileX = toNumber sidebarRight + (toNumber availableTrackWidth - toNumber mobileWidth * mobileScale) / 2.0
+      drawNonVocals someStuff = if narrow && not stuff.app.settings.preview3D
+        then do
+          C.save stuff.context
+          C.translate stuff.context { translateX: mobileX, translateY: windowH * (1.0 - mobileScale) }
+          C.scale stuff.context { scaleX: mobileScale, scaleY: mobileScale }
+          drawSubset true 0 someStuff
+          C.restore stuff.context
+        else drawSubset true startX3D someStuff
+      drawVocals someStuff = if narrow
+        then do
+          C.save stuff.context
+          C.beginPath stuff.context
+          C.rect stuff.context { x: toNumber sidebarRight, y: 0.0, width: toNumber availableTrackWidth + toNumber _M, height: windowH }
+          C.clip stuff.context
+          drawSubset false 95 someStuff
+          C.restore stuff.context
+        else drawSubset false 0 someStuff
   -- first draw everything but vocals
   if stuff.app.settings.preview3D
     then drawNonVocals stuff { track3DWidth = colW3D, track3DTop = highwayTop3D }

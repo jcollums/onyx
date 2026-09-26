@@ -21,7 +21,7 @@ import           Audio                 (Audio, loadAudio, playFrom, stop)
 import           Draw                  (draw, getWindowDims, numMod, _B, _M)
 import           Draw.Common           (App, AppTime (..), Settings, Drawer (..), BadgeInfo, Draw)
 import           Images
-import           Song                  (Flex (..), Song (..), isForeignSong, vocalCount, DrumMode (..), Drums (..), drumsProTo4)
+import           Song                  (Flex (..), Song (..), Protar (..), isForeignSong, vocalCount, DrumMode (..), Drums (..), drumsProTo4)
 import           Style                 (customize, preview3D)
 import           Draw.Drums         (drawDrums, drawDrumsP)
 import           Draw.Five          (drawFiveFast, drawFiveP)
@@ -169,6 +169,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                    , typeIcon: o.typeIcon
                    , typeIconURL: imageURL o.typeIcon
                    , typeVertical: o.typeVertical
+                   , typeWidth: o.typeWidth
                    , difficulties: map (diff enabled) (take 1 o.diffs) <> map (diff false) (drop 1 o.diffs)
                    }
               insts = concat
@@ -181,6 +182,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       "keys" -> image_icon_keys
                       _      -> image_icon_guitar
                     , typeVertical: true
+                    , typeWidth: 5 * customize.widthStandardFret + 2
                     , diffs: pick drawFiveFast drawFiveP ds
                     , count: 1
                     }
@@ -190,6 +192,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "6-Fret (GHL)"
                     , typeIcon: image_icon_ghl
                     , typeVertical: true
+                    , typeWidth: 3 * customize.widthStandardFret + 2
                     , diffs: pick drawSix drawSixP ds
                     , count: 1
                     }
@@ -209,6 +212,9 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       DrumsReal -> image_icon_real_drums
                       _         -> image_icon_drums
                     , typeVertical: true
+                    , typeWidth: case dtype of
+                      Drums5 -> 5 * customize.widthStandardFret + 2
+                      _ -> 4 * customize.widthStandardFret + 2
                     , diffs: pick drawDrums drawDrumsP ds
                     , count: 1
                     }
@@ -219,6 +225,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                         { typeName: "Drums (4)"
                         , typeIcon: image_icon_drums
                         , typeVertical: true
+                        , typeWidth: 4 * customize.widthStandardFret + 2
                         , diffs: pick drawDrums drawDrumsP unpro
                         , count: 1
                         }
@@ -230,6 +237,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Pro Keys"
                     , typeIcon: image_icon_pro_keys
                     , typeVertical: true
+                    , typeWidth: 282
                     , diffs: pick drawProKeysFast drawProKeysP ds
                     , count: 1
                     }
@@ -243,6 +251,10 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       "bass" -> image_icon_pro_bass
                       _      -> image_icon_pro_guitar
                     , typeVertical: true
+                    , typeWidth: case uncons ds of
+                      Nothing -> 6 * customize.widthProtarFret + 2
+                      Just {head: h} -> case snd h of
+                        Protar p -> p.chordsWidth + p.strings * customize.widthProtarFret + 2
                     , diffs: pick drawProtar drawProtarP ds
                     , count: 1
                     }
@@ -252,6 +264,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Dance"
                     , typeIcon: image_icon_dance
                     , typeVertical: true
+                    , typeWidth: 136
                     , diffs: only drawDance ds
                     , count: 1
                     }
@@ -261,6 +274,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                     { typeName: "Amplitude"
                     , typeIcon: image_icon_amplitude
                     , typeVertical: true
+                    , typeWidth: 105
                     , diffs: only drawAmplitude ds
                     , count: 1
                     }
@@ -273,6 +287,7 @@ main = catchException (\e -> displayError (show e) *> throwException e) do
                       2 -> image_icon_vocal_2
                       _ -> image_icon_vocal_1
                     , typeVertical: false
+                    , typeWidth: 0
                     , diffs: only drawVocal ds
                     , count: vocalCount ds
                     }

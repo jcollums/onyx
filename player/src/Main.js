@@ -61,6 +61,32 @@ exports.closeMenu = function() {
 
 var menuImmutable = null;
 var menuMutable = null;
+var mobileCharts = [];
+var mobileSelection = null;
+
+function isNarrowScreen() {
+  return window.matchMedia('(max-width: 700px)').matches;
+}
+
+function chartKey(part, fpart) {
+  return JSON.stringify([part.partName, fpart.typeName]);
+}
+
+function selectedMobileChart() {
+  var selected = mobileCharts.filter(function(chart) { return chart.key === mobileSelection; })[0];
+  return selected || mobileCharts.filter(function(chart) {
+    return chart.fpart.difficulties.some(function(diff) { return diff.enabled; });
+  })[0] || mobileCharts[0];
+}
+
+function updateMobileButtons() {
+  var selected = selectedMobileChart();
+  if (!selected) return;
+  mobileSelection = selected.key;
+  mobileCharts.forEach(function(chart) {
+    chart.button.setAttribute('aria-pressed', chart.key === selected.key ? 'true' : 'false');
+  });
+}
 
 // https://stackoverflow.com/a/122190 by ConroyP
 function clone(obj) {
@@ -110,6 +136,7 @@ function serializeMenu() {
     s: menuMutable.staticVert      ? 1 : 0,
     b: menuMutable.blackBackground ? 1 : 0,
     p: menuMutable.preview3D       ? 1 : 0,
+    m: mobileSelection,
     v: visible
   };
 }
@@ -122,6 +149,7 @@ function applyMenuSettings(state) {
   if ('s' in state) menuMutable.staticVert      = !!state.s;
   if ('b' in state) menuMutable.blackBackground = !!state.b;
   if ('p' in state) menuMutable.preview3D       = !!state.p;
+  if (typeof state.m === 'string') mobileSelection = state.m;
   if (Array.isArray(state.v)) {
     var enabled = {};
     state.v.forEach(function(k) {
@@ -172,6 +200,40 @@ exports.fillMenu = function(song) {
       // restore any settings saved in the URL before building the controls
       applyMenuSettings(readUrlSettings());
       menuImmutable = clone(menuMutable);
+      var mobileNav = document.getElementById('mobile-instruments');
+      mobileCharts = [];
+      menuMutable.parts.forEach(function(part, partIndex) {
+        part.flexParts.forEach(function(fpart, flexIndex) {
+          if (!fpart.difficulties.length) return;
+          var button = document.createElement('button');
+          var img = document.createElement('img');
+          var chart = {
+            key: chartKey(part, fpart),
+            partIndex: partIndex,
+            flexIndex: flexIndex,
+            fpart: fpart,
+            button: button
+          };
+          button.type = 'button';
+          button.setAttribute('aria-label', part.partName + ' ' + fpart.typeName);
+          img.src = fpart.typeIconURL;
+          img.alt = '';
+          button.appendChild(img);
+          button.addEventListener('click', function(e) {
+            e.stopPropagation();
+            mobileSelection = chart.key;
+            updateMobileButtons();
+            writeUrlSettings();
+          });
+          mobileNav.appendChild(button);
+          mobileCharts.push(chart);
+        });
+      });
+      // The canvas's global touch handler interprets taps as timeline/menu
+      // input. Keep instrument taps on the overlay while preserving click.
+      mobileNav.addEventListener('touchstart', function(e) { e.stopPropagation(); });
+      mobileNav.addEventListener('click', function(e) { e.stopPropagation(); });
+      updateMobileButtons();
       function tag(p,t,f){
         var element = document.createElement(t);
         if (f) f(element);
@@ -261,6 +323,27 @@ exports.fillMenu = function(song) {
 };
 
 exports.readMenu = function() {
+  if (isNarrowScreen() && mobileCharts.length) {
+    var selected = selectedMobileChart();
+    // Keep desktop's checked difficulties untouched. The narrow layout draws
+    // exactly one difficulty of the selected chart, even after a resize.
+    return Object.assign({}, menuImmutable, {
+      parts: menuImmutable.parts.map(function(part, partIndex) {
+        return Object.assign({}, part, {
+          flexParts: part.flexParts.map(function(fpart, flexIndex) {
+            var active = partIndex === selected.partIndex && flexIndex === selected.flexIndex;
+            var difficulty = fpart.difficulties.findIndex(function(diff) { return diff.enabled; });
+            if (difficulty < 0) difficulty = 0;
+            return Object.assign({}, fpart, {
+              difficulties: fpart.difficulties.map(function(diff, index) {
+                return Object.assign({}, diff, { enabled: active && index === difficulty });
+              })
+            });
+          })
+        });
+      })
+    });
+  }
   return menuImmutable;
 };
 
